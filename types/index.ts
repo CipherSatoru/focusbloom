@@ -1,156 +1,183 @@
-// ─── App-wide type definitions ─────────────────────────────────
+export type ThemeMode = 'system' | 'light' | 'dark';
 
-// A tracked app that can be blocked or allowed
-export type TrackedApp = {
-  id: string;
+export interface PermissionStatus {
+  usageAccess: boolean;
+  accessibility: boolean;
+  overlay: boolean;
+  notificationAccess: boolean;
+  deviceAdmin: boolean;
+  deviceOwner: boolean;
+  batteryOptimizationExempt: boolean;
+  postNotifications: boolean;
+  vpnPrepared: boolean;
+  vpnRunning: boolean;
+  canInstallPackages: boolean;
+  sdkInt: number;
+}
+
+export interface InstalledApp {
   packageName: string;
   name: string;
   icon: string | null;
-  category: AppCategory;
-  isBlocked: boolean;
-  dailyLimit: number | null; // minutes, null = no limit
-  isWhitelisted: boolean; // allowed during study mode
-};
+  isSocial: boolean;
+  groupId: string;
+}
 
-export type AppCategory =
-  | 'social'
-  | 'entertainment'
-  | 'productivity'
-  | 'communication'
-  | 'study'
-  | 'utilities'
-  | 'other';
-
-// A daily habit that must be completed to unlock apps
-export type Habit = {
-  id: string;
+export interface CommitmentPlan {
+  planId: string;
   name: string;
-  description: string;
-  target: number; // target count (e.g., 30 minutes, 1 session)
-  unit: 'minutes' | 'sessions' | 'times';
-  completed: number; // current progress
-  isCompleted: boolean;
-  streak: number; // consecutive days completed
-  bestStreak: number;
-  difficulty: 'easy' | 'medium' | 'hard';
-  color: string; // personal color choice
-  emoji: string; // user's chosen emoji, NOT a default
-};
+  isLocked: boolean;
+  strictMode: boolean;
+  blockAllSocial: boolean;
+  freezeUpdatesWhileLocked: boolean;
+  networkDnsShieldEnabled: boolean;
+  createdAtUtcMs: number;
+  durationDays: number;
+  remainingCommitmentMs: number;
+  anchoredTzOffsetMs: number;
+  activeDaysOfWeek: number[]; // 1=Sun..7=Sat
+  rules: Record<string, number>; // packageName -> dailyLimitSeconds (0 = blocked)
+  customBlockedDomains: string[];
+}
 
-// A study session
-export type StudySession = {
+export interface ActiveFocusSession {
+  sessionId: string;
+  strict: boolean;
+  targetDurationSeconds: number;
+  remainingSeconds: number;
+}
+
+export interface XpHistoryItem {
   id: string;
-  startTime: number;
-  endTime: number | null;
-  duration: number; // actual minutes
-  targetDuration: number; // planned minutes
-  wasCompleted: boolean;
-  distractionsBlocked: number; // how many app-open attempts were blocked
-};
+  amount: number;
+  label: string;
+  date: string;
+  timestamp: number;
+}
 
-// Usage data for a single app on a single day
-export type AppUsageEntry = {
+export interface NativeSnapshot {
+  logicalDayKey: string;
+  clockTampered: boolean;
+  totalXp: number;
+  cleanStreakDays: number;
+  bestStreakDays: number;
+  blockedAttemptsToday: number;
+  blockedAttemptsTotal: number;
+  tamperEventsToday: number;
+  xpHistory: XpHistoryItem[];
+  usageSecondsToday: Record<string, number>;
+  plan: CommitmentPlan | null;
+  activeFocusSession: ActiveFocusSession | null;
+}
+
+export interface AppUsageRow {
   packageName: string;
   appName: string;
-  category: AppCategory;
-  timeSpent: number; // minutes
-  opens: number;
-  date: string; // YYYY-MM-DD
-};
-
-// Daily summary
-export type DailySummary = {
+  category: 'social' | 'other';
+  timeSpentMinutes: number;
+  timeSpentSeconds: number;
   date: string;
-  totalScreenTime: number; // minutes
-  studyTime: number; // minutes
-  habitsCompleted: number;
-  totalHabits: number;
-  focusScore: number; // 0-100
-  distractionsBlocked: number;
-};
+}
 
-// Emergency unlock attempt
-export type EmergencyUnlock = {
+export interface WeeklySocialDay {
+  date: string;
+  socialMinutes: number;
+  totalMinutes: number;
+}
+
+export type AlarmMissionType = 'math' | 'typing' | 'qr';
+export type MathDifficulty = 'easy' | 'medium' | 'hard';
+
+export interface StudentAlarm {
   id: string;
-  timestamp: number;
-  problem: string;
-  answer: number;
-  userAnswer: number | null;
-  wasCorrect: boolean;
-  wasUsed: boolean;
-};
+  hour: number;
+  minute: number;
+  daysOfWeek: number[]; // 1=Sun..7=Sat; empty = one-time
+  label: string;
+  enabled: boolean;
+  missionType: AlarmMissionType;
+  mathDifficulty: MathDifficulty;
+  mathCount: number;
+  typingPhrase: string;
+  qrTargetValue: string;
+  qrTargetLabel: string;
+  escalatingVolume: boolean;
+  startVolumePercent: number;
+}
 
-// Physical activity goal for unlock
-export type ActivityGoal = {
-  type: 'steps' | 'activeMinutes' | 'activeCalories';
-  target: number;
-  current: number;
-  unit: string;
-};
+export interface RingingAlarmState {
+  alarmId: string;
+  kind: 'wake_alarm' | 'study_ping';
+  label: string;
+  missionType: 'math' | 'typing' | 'qr' | 'captcha';
+  mathDifficulty: MathDifficulty;
+  mathCount: number;
+  typingPhrase: string;
+  qrTargetLabel: string;
+  hasQrTarget: boolean;
+  captchaCode: string;
+  escalatingVolume: boolean;
+  startVolumePercent: number;
+  startedAtMs: number;
+  graceEndElapsedMs: number;
+  isTest: boolean;
+}
 
-// Settings
-export type Settings = {
-  // Study mode
-  defaultStudyDuration: number; // minutes
-  autoStartBreaks: boolean;
-  breakDuration: number; // minutes
-  blockedApps: string[]; // package names
-  whitelistedApps: string[]; // package names allowed during study
-  blockNotifications: boolean;
-  blockWebsites: boolean;
-  blockedWebsites: string[];
+export interface NativeMathQuestion {
+  active: boolean;
+  solved: number;
+  total: number;
+  question: string;
+  isBackup: boolean;
+}
 
-  // Emergency unlock
-  maxEmergencyUnlocksPerDay: number;
-  mathProblemDifficulty: 'easy' | 'medium' | 'hard';
-  requirePhysicalActivity: boolean;
-  activityGoal: ActivityGoal;
+export interface NativeMathResult {
+  correct: boolean;
+  completed: boolean;
+  solved?: number;
+  total?: number;
+  question?: string;
+}
 
-  // Habit-based unlocking
-  enableHabitUnlock: boolean;
-  requiredHabitsForUnlock: number; // how many habits must be completed
+export interface StudentRoutines {
+  bedtimeEnabled: boolean;
+  bedtimeStartMin: number;
+  bedtimeEndMin: number;
+  morningLockEnabled: boolean;
+  bedtimeActiveNow: boolean;
+  morningLockActiveNow: boolean;
+}
 
-  // General
-  darkMode: 'auto' | 'light' | 'dark';
-  notificationsEnabled: boolean;
-  studyReminders: boolean;
-  reminderTimes: string[]; // HH:MM format
-  motivationalQuotes: boolean;
-  quoteFrequency: number; // minutes between quotes
-  lastEmergencyReset: number; // timestamp of last daily reset
-};
+export interface Habit {
+  id: string;
+  name: string;
+  note: string;
+  completedDates: string[]; // logical day keys
+}
 
-// Store state
-export type RootStore = {
-  // Data
-  trackedApps: TrackedApp[];
-  habits: Habit[];
-  studySessions: StudySession[];
-  usageHistory: AppUsageEntry[];
-  dailySummaries: DailySummary[];
-  emergencyUnlocks: EmergencyUnlock[];
-  settings: Settings;
+export interface ExamGoal {
+  id: string;
+  title: string;
+  targetDate: string; // YYYY-MM-DD
+  dailyMinutesGoal: number;
+}
 
-  // Runtime state
-  isStudyModeActive: boolean;
-  currentStudySession: StudySession | null;
-  isBlocked: boolean;
-  blockedAppPackageName: string | null;
-  emergencyUnlocksUsedToday: number;
+export interface UpdateCheckResult {
+  checked: boolean;
+  updateAvailable: boolean;
+  currentVersion: string;
+  latestVersion?: string;
+  apkSizeBytes?: number;
+  releaseNotes?: string;
+  hasChecksum?: boolean;
+  blockedByFreeze?: boolean;
+  canInstallPackages?: boolean;
+  statusMessage: string;
+}
 
-  // Actions
-  addHabit: (habit: Omit<Habit, 'id' | 'streak' | 'bestStreak' | 'completed' | 'isCompleted'>) => void;
-  updateHabit: (id: string, updates: Partial<Habit>) => void;
-  completeHabit: (id: string, amount?: number) => void;
-  resetHabits: () => void;
-  startStudySession: (duration: number) => void;
-  endStudySession: (completed: boolean) => void;
-  blockApp: (packageName: string) => void;
-  unblockApp: (packageName: string) => void;
-  setStudyMode: (active: boolean) => void;
-  updateSettings: (settings: Partial<Settings>) => void;
-  recordEmergencyUnlock: (unlock: EmergencyUnlock) => void;
-  resetDailyEmergencyUnlocks: () => void;
-  addUsageEntry: (entry: AppUsageEntry) => void;
-  updateActivityGoal: (current: number) => void;
-};
+export interface UpdateDownloadProgress {
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  stage: 'downloading' | 'verifying' | 'installing';
+}

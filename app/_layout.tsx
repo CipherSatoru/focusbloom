@@ -1,58 +1,88 @@
-import { Stack } from 'expo-router';
-import { useEffect } from 'react';
+import React, { useEffect } from 'react';
+import { AppState, Linking } from 'react-native';
+import { Stack, useRouter, usePathname } from 'expo-router';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
 import { useStore } from '@/store';
-import { getStartOfToday } from '@/utils/dateHelpers';
 
-export default function RootLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
-  const resetDailyUnlocks = useStore((state) => state.resetDailyEmergencyUnlocks);
-  const lastReset = useStore((state) => state.settings.lastEmergencyReset);
+function RootNavigator() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const { colors } = useTheme();
+  const hydrateFromNative = useStore((s) => s.hydrateFromNative);
+  const refreshRingingState = useStore((s) => s.refreshRingingState);
+  const loadInstalledApps = useStore((s) => s.loadInstalledApps);
+  const runUpdateCheck = useStore((s) => s.runUpdateCheck);
+  const ringingAlarm = useStore((s) => s.ringingAlarm);
+  const activeFocus = useStore((s) => s.snapshot.activeFocusSession);
 
-  // Reset emergency unlocks at midnight
   useEffect(() => {
-    const now = Date.now();
-    const todayStart = getStartOfToday();
+    hydrateFromNative();
+    loadInstalledApps();
+    runUpdateCheck().catch(() => {});
 
-    if (!lastReset || lastReset < todayStart) {
-      resetDailyUnlocks();
-      useStore.getState().updateSettings({
-        lastEmergencyReset: now,
-      });
-    }
+    const appSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        hydrateFromNative();
+      }
+    });
 
-    // Set up midnight reset
-    const hoursUntilMidnight = 24 - new Date().getHours();
-    const msUntilMidnight = hoursUntilMidnight * 60 * 60 * 1000;
+    // Listen to deep links (e.g. focusbloom://alarm-ring while app is already foregrounded)
+    const urlSub = Linking.addEventListener('url', () => {
+      hydrateFromNative();
+    });
 
-    const timer = setTimeout(() => {
-      resetDailyUnlocks();
-      useStore.getState().updateSettings({
-        lastEmergencyReset: Date.now(),
-      });
-    }, msUntilMidnight);
-
-    return () => clearTimeout(timer);
+    return () => {
+      appSub.remove();
+      urlSub.remove();
+    };
   }, []);
+
+  // Poll ringing state every 3s while an active focus session is running so in-app Study Check-Ins pin immediately
+  useEffect(() => {
+    if (!activeFocus) return;
+    const id = setInterval(() => {
+      refreshRingingState().catch(() => {});
+    }, 3000);
+    return () => clearInterval(id);
+  }, [activeFocus?.sessionId]);
+
+  useEffect(() => {
+    if (ringingAlarm && pathname !== '/alarm-ring') {
+      router.replace('/alarm-ring');
+    }
+  }, [ringingAlarm, pathname]);
 
   return (
     <Stack
       screenOptions={{
-        headerStyle: {
-          backgroundColor: 'transparent',
-        },
-        headerShadowVisible: false,
-        headerTitleStyle: {
-          fontFamily: 'Georgia',
-          fontSize: 18,
-          fontWeight: '700',
-        },
-        animation: 'slide_from_right',
+        headerShown: false,
+        contentStyle: { backgroundColor: colors.background },
+        animation: 'fade',
       }}
     >
-      {children}
+      <Stack.Screen name="index" />
+      <Stack.Screen name="plan" />
+      <Stack.Screen name="focus" />
+      <Stack.Screen name="progress" />
+      <Stack.Screen name="settings" options={{ animation: 'slide_from_right' }} />
+      <Stack.Screen
+        name="alarm-ring"
+        options={{
+          animation: 'fade',
+          gestureEnabled: false,
+        }}
+      />
     </Stack>
+  );
+}
+
+export default function RootLayout() {
+  return (
+    <SafeAreaProvider>
+      <ThemeProvider>
+        <RootNavigator />
+      </ThemeProvider>
+    </SafeAreaProvider>
   );
 }
