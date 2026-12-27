@@ -1,6 +1,6 @@
 {
   "name": "focusbloom",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Strict, loophole-resistant Android social media limiter, monthly focus planner, XP progression, and in-app self-updater.",
   "main": "expo-router/entry",
   "scripts": {

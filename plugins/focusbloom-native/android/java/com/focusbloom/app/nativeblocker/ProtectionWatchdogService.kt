@@ -200,10 +200,10 @@ class ProtectionWatchdogService : Service() {
             val nm = getSystemService(NotificationManager::class.java)
             val shieldChannel = NotificationChannel(
                 CHANNEL_ID,
-                "Focus Blossom Shield",
+                "FocusBloom Shield",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Shows active Focus Blossom protection and daily commitment status."
+                description = "Shows active FocusBloom protection and daily commitment status."
                 setShowBadge(false)
             }
             val alertChannel = NotificationChannel(
@@ -260,7 +260,7 @@ class ProtectionWatchdogService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_focus_shield)
-            .setContentTitle("Focus Blossom")
+            .setContentTitle("FocusBloom")
             .setContentText(contentText)
             .setOngoing(true)
             .setSilent(true)

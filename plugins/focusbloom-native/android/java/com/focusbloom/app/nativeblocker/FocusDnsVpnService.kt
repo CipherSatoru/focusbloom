@@ -125,7 +125,7 @@ class FocusDnsVpnService : VpnService() {
         }
         val notification = NotificationCompat.Builder(this, VPN_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_focus_shield)
-            .setContentTitle("Focus Blossom Network Shield")
+            .setContentTitle("FocusBloom Network Shield")
             .setContentText("Blocking social websites locally on your device")
             .setOngoing(true)
             .setSilent(true)
@@ -142,7 +142,7 @@ class FocusDnsVpnService : VpnService() {
     private fun startTunnel() {
         try {
             val builder = Builder()
-                .setSession("Focus Blossom Domain Shield")
+                .setSession("FocusBloom Domain Shield")
                 .addAddress(LOCAL_TUN_IPV4, 32)
                 .addRoute(VIRTUAL_DNS_IPV4, 32)
                 .addDnsServer(VIRTUAL_DNS_IPV4)

@@ -35,11 +35,11 @@ class UpdateInstallReceiver : BroadcastReceiver() {
             }
             PackageInstaller.STATUS_SUCCESS -> {
                 BlockerEngine.revokeSelfUpdateWindow(context)
-                Log.i(TAG, "Focus Blossom update installed successfully.")
+                Log.i(TAG, "FocusBloom update installed successfully.")
             }
             else -> {
                 BlockerEngine.revokeSelfUpdateWindow(context)
-                Log.w(TAG, "Focus Blossom update status=$status msg=$message")
+                Log.w(TAG, "FocusBloom update status=$status msg=$message")
             }
         }
     }

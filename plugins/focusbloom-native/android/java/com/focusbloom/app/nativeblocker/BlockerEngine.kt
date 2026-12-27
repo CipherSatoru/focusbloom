@@ -1271,7 +1271,7 @@ object BlockerEngine {
                         blocked = true,
                         reason = "clock_tamper",
                         displayTitle = "Automatic time required",
-                        detailMessage = "Focus Blossom noticed your phone clock or timezone changed. Restore Automatic date & time to resume allowed minutes.",
+                        detailMessage = "FocusBloom noticed your phone clock or timezone changed. Restore Automatic date & time to resume allowed minutes.",
                         usedSecondsToday = groupUsedSec,
                         limitSecondsToday = limitSec
                     ),
@@ -1284,7 +1284,7 @@ object BlockerEngine {
                 val lockNote = if (plan.isLocked) {
                     "Locked for $daysLeft more day${if (daysLeft == 1) "" else "s"}."
                 } else {
-                    "Blocked by your Focus Blossom plan."
+                    "Blocked by your FocusBloom plan."
                 }
                 return@synchronized Pair(
                     BlockDecision(

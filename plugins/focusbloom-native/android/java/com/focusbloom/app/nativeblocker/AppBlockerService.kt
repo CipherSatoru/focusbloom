@@ -28,9 +28,9 @@ import java.util.Locale
  * 4. Hardened Settings / SubSettings / PermissionController / PackageInstaller / SystemUI FGS Manager
  *    tamper guard:
  *    - Handles Android 10–15 `com.android.settings.SubSettings` fragment headers/viewIds.
- *    - Sticky 15s Focus Blossom App Info tracker (scrolling down never drops protection).
+ *    - Sticky 15s FocusBloom App Info tracker (scrolling down never drops protection).
  *    - Never false-triggers on the normal Notification Shade (`com.android.systemui`).
- *    - Narrow 90-second self-update exemption strictly for verified Focus Blossom updates.
+ *    - Narrow 90-second self-update exemption strictly for verified FocusBloom updates.
  */
 class AppBlockerService : AccessibilityService() {
 
@@ -226,7 +226,7 @@ class AppBlockerService : AccessibilityService() {
                 BlockerEngine.recordBlockedAttempt(this, matchedDomain)
                 ejectAndShowOverlay(
                     title = "$matchedDomain is blocked",
-                    message = "Social websites are blocked by your Focus Blossom plan so your daily limits stay accurate.",
+                    message = "Social websites are blocked by your FocusBloom plan so your daily limits stay accurate.",
                     badge = "Web Shield",
                     isTamper = false
                 )
@@ -268,7 +268,7 @@ class AppBlockerService : AccessibilityService() {
         ejectAndShowOverlay(
             title = decision.displayTitle,
             message = decision.detailMessage,
-            badge = if (decision.reason == "focus_session") "Focus Session" else "Focus Blossom Shield",
+            badge = if (decision.reason == "focus_session") "Focus Session" else "FocusBloom Shield",
             isTamper = decision.reason == "clock_tamper"
         )
     }
@@ -332,7 +332,7 @@ class AppBlockerService : AccessibilityService() {
             return true
         }
 
-        // If user escaped to Home or another app while alarm is ringing (allow Focus Blossom & camera permission dialog)
+        // If user escaped to Home or another app while alarm is ringing (allow FocusBloom & camera permission dialog)
         if (pkg != this.packageName && !pkg.contains("permissioncontroller")) {
             relaunchAlarmMissionScreen()
             return true
@@ -368,13 +368,13 @@ class AppBlockerService : AccessibilityService() {
         val mentionsFocusApp = FOCUS_APP_TOKENS.any { lowerText.contains(it) }
         val nowElapsed = SystemClock.elapsedRealtime()
 
-        // Track sticky Focus Blossom presence inside Settings/AppInfo so scrolling down stays guarded!
+        // Track sticky FocusBloom presence inside Settings/AppInfo so scrolling down stays guarded!
         if ((pkg == "com.android.settings" || pkg.contains("securitycenter") || pkg.contains("safecenter")) && mentionsFocusApp) {
             lastSettingsFocusAppElapsedMs = nowElapsed
         }
         val stickyFocusContext = (nowElapsed - lastSettingsFocusAppElapsedMs) < STICKY_SETTINGS_WINDOW_MS
 
-        // Allow narrow 90-second self-update window strictly for verified Focus Blossom update / unknown-apps toggle
+        // Allow narrow 90-second self-update window strictly for verified FocusBloom update / unknown-apps toggle
         if (BlockerEngine.isSelfUpdateWindowActive(this)) {
             val hasDangerousAction = DANGEROUS_UNINSTALL_KEYWORDS.any { lowerText.contains(it) }
             val isUnknownSources = (lowerClass.contains("manageunknown") ||
@@ -391,7 +391,7 @@ class AppBlockerService : AccessibilityService() {
         }
 
         // CRITICAL (B1 / B3): For com.android.systemui, NEVER trigger on normal Notification Shade!
-        // Only trigger on Android 13+ FGS Manager / Active Apps stop dialog targeting Focus Blossom.
+        // Only trigger on Android 13+ FGS Manager / Active Apps stop dialog targeting FocusBloom.
         if (pkg == "com.android.systemui") {
             val isFgsDialog = lowerClass.contains("fgsmanager") ||
                 lowerText.contains("fgs_manager") ||
@@ -403,7 +403,7 @@ class AppBlockerService : AccessibilityService() {
                 performGlobalAction(GLOBAL_ACTION_BACK)
                 ejectAndShowOverlay(
                     title = "Protection is locked",
-                    message = "Stopping Focus Blossom from Active Apps is blocked during a locked plan.",
+                    message = "Stopping FocusBloom from Active Apps is blocked during a locked plan.",
                     badge = "Tamper Guard",
                     isTamper = true
                 )
@@ -441,7 +441,7 @@ class AppBlockerService : AccessibilityService() {
             plan.networkDnsShieldEnabled && (lowerClass.contains("vpnsettings") ||
                 (isSettingsApp && (lowerText.contains("private dns") ||
                     lowerText.contains("vpn_settings") ||
-                    (lowerText.contains("vpn") && lowerText.contains("focus blossom"))))) ->
+                    (lowerText.contains("vpn") && (lowerText.contains("focusbloom") || lowerText.contains("focus blossom")))))) ->
                 tamperReason = "VPN and Private DNS settings are locked while Network Domain Shield is active."
 
             (lowerClass.contains("deviceadmin") || lowerClass.contains("accessibility") ||
@@ -449,22 +449,22 @@ class AppBlockerService : AccessibilityService() {
                 lowerClass.contains("notificationaccess") || lowerClass.contains("installedappdetails") ||
                 lowerClass.contains("appinfo") || lowerClass.contains("uninstaller") ||
                 lowerClass.contains("applicationdetails")) && (mentionsFocusApp || stickyFocusContext) ->
-                tamperReason = "Focus Blossom settings and uninstall controls are locked until your plan ends."
+                tamperReason = "FocusBloom settings and uninstall controls are locked until your plan ends."
 
             pkg == "com.android.vending" && mentionsFocusApp && DANGEROUS_UNINSTALL_KEYWORDS.any { lowerText.contains(it) } ->
-                tamperReason = "Uninstalling Focus Blossom is locked until your commitment finishes."
+                tamperReason = "Uninstalling FocusBloom is locked until your commitment finishes."
 
             (pkg.contains("packageinstaller") || pkg.contains("securitycenter") || pkg.contains("safecenter") ||
                 pkg.contains("systemmanager") || pkg.contains("permissioncontroller")) &&
                 (mentionsFocusApp || stickyFocusContext) ->
-                tamperReason = "Focus Blossom protection settings are locked until your plan finishes."
+                tamperReason = "FocusBloom protection settings are locked until your plan finishes."
 
             // Scrolled App Info screen inside com.android.settings (stickyFocusContext stays true for 15s!)
             isSettingsApp && (mentionsFocusApp || stickyFocusContext) &&
                 (DANGEROUS_UNINSTALL_KEYWORDS.any { lowerText.contains(it) } ||
                     lowerText.contains("entity_header") ||
-                    lowerText.contains("use focus blossom shield")) ->
-                tamperReason = "Focus Blossom settings are locked until your strict commitment finishes."
+                    (lowerText.contains("use focusbloom shield") || lowerText.contains("use focus blossom shield"))) ->
+                tamperReason = "FocusBloom settings are locked until your strict commitment finishes."
         }
 
         if (tamperReason != null) {
