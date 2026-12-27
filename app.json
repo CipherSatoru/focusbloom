@@ -1,14 +1,17 @@
 {
   "expo": {
-    "name": "Focus Blossom",
+    "name": "FocusBloom",
     "slug": "focusbloom",
     "scheme": "focusbloom",
-    "version": "2.0.0",
+    "version": "2.0.1",
     "description": "Strict, loophole-resistant social media blocker and daily focus planner.",
     "orientation": "portrait",
+    "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
     "backgroundColor": "#F8F4E9",
     "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
       "backgroundColor": "#F8F4E9"
     },
     "ios": {
@@ -17,10 +20,18 @@
     },
     "android": {
       "package": "com.focusbloom.app",
-      "versionCode": 2,
+      "versionCode": 3,
+      "icon": "./assets/icon.png",
       "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "monochromeImage": "./assets/monochrome-icon.png",
         "backgroundColor": "#F8F4E9"
-      }
+      },
+      "blockedPermissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE"
+      ]
     },
     "web": {
       "bundler": "metro",
@@ -31,7 +42,7 @@
       [
         "expo-camera",
         {
-          "cameraPermission": "Allow Focus Blossom to scan your registered QR code or barcode to turn off wake-up alarms.",
+          "cameraPermission": "Allow FocusBloom to scan your registered QR code or barcode to turn off wake-up alarms.",
           "recordAudioAndroid": false
         }
       ],

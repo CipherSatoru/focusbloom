@@ -206,7 +206,7 @@ export default function TodayScreen() {
                         { color: colors.primaryText, fontFamily: theme.typography.bodyMedium.fontFamily },
                       ]}
                     >
-                      Focus Blossom v{updateInfo.latestVersion} is ready
+                      FocusBloom v{updateInfo.latestVersion} is ready
                     </Text>
                     <Text
                       style={[

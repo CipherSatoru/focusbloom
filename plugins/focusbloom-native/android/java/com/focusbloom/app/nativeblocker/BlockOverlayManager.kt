@@ -24,7 +24,7 @@ import com.focusbloom.app.R
  *
  * Anti-AI & Zero-Loophole guarantees:
  * - NO "Ignore" button, NO "5 more minutes" button, NO emojis.
- * - Matches Focus Blossom's exact warm linen paper (#F8F4E9) & dark charcoal (#181917)
+ * - Matches FocusBloom's exact warm linen paper (#F8F4E9) & dark charcoal (#181917)
  *   WCAG AA palette, serif display heading, and custom VectorDrawable botanical shield.
  * - Single action: "Return to Focus" (sends user cleanly back to Home screen).
  */
@@ -38,7 +38,7 @@ object BlockOverlayManager {
         context: Context,
         title: String,
         message: String,
-        subtitleBadge: String = "Focus Blossom Shield",
+        subtitleBadge: String = "FocusBloom Shield",
         isTamperAlert: Boolean = false,
         onReturnHome: () -> Unit
     ) {

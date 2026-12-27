@@ -761,7 +761,7 @@ export default function PlanScreen() {
                 Freeze App Updates While Locked
               </Text>
               <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-                Defers Focus Blossom self-updates until your commitment ends.
+                Defers FocusBloom self-updates until your commitment ends.
               </Text>
             </View>
             <Switch

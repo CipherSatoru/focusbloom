@@ -35,7 +35,7 @@ import java.util.concurrent.Executors
  * 3. Pre-install native verification via `PackageManager.getPackageArchiveInfo`:
  *    - `archive.packageName == context.packageName`
  *    - `archive.longVersionCode > currentLongVersionCode` (downgrades rejected)
- *    - Signing certificate SHA-256 matches the currently installed Focus Blossom APK
+ *    - Signing certificate SHA-256 matches the currently installed FocusBloom APK
  *    - SHA-256 checksum matches (mandatory when a strict plan is locked — fail closed)
  * 4. Respects `freezeUpdatesWhileLocked` setting.
  * 5. Opens narrow 90-second self-update tamper exception ONLY after every verification succeeds.
@@ -275,7 +275,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                     val res = Arguments.createMap().apply {
                         putBoolean("success", false)
                         putBoolean("needsInstallPermission", true)
-                        putString("message", "Allow Focus Blossom to install updates first, then tap Download & Install again.")
+                        putString("message", "Allow FocusBloom to install updates first, then tap Download & Install again.")
                     }
                     promise.resolve(res)
                     return@execute
@@ -366,7 +366,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         } ?: return Pair(false, "The downloaded update file could not be read.")
 
         if (archiveInfo.packageName != reactContext.packageName) {
-            return Pair(false, "Update rejected: package identifier does not match Focus Blossom.")
+            return Pair(false, "Update rejected: package identifier does not match FocusBloom.")
         }
 
         val installed = getInstalledPackageInfo()
@@ -379,7 +379,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         val installedCerts = extractSigningCertSha256s(installed)
         val archiveCerts = extractSigningCertSha256s(archiveInfo)
         if (installedCerts.isEmpty() || archiveCerts.isEmpty() || installedCerts != archiveCerts) {
-            return Pair(false, "Update rejected: signing certificate does not match your installed Focus Blossom.")
+            return Pair(false, "Update rejected: signing certificate does not match your installed FocusBloom.")
         }
 
         return Pair(true, "Verified")

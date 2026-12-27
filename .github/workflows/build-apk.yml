@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-android:
-    name: Verify & Build Focus Blossom APK
+    name: Verify & Build FocusBloom APK
     runs-on: ubuntu-latest
 
     steps:
@@ -132,24 +132,28 @@ jobs:
           VERSION_CODE=$(node -p "require('./app.json').expo.android.versionCode")
           NOTES_FILE=$(mktemp)
           cat <<EOF > "$NOTES_FILE"
-          ## Focus Blossom $TAG
+          ## FocusBloom $TAG
 
           Download **\`focusbloom-release.apk\`** below to install on Android 8.0+ (API 26–35; \`arm64-v8a\`, \`armeabi-v7a\`, \`x86\`, \`x86_64\`).
 
-          > **First-time install note:** If you previously installed an older debug-signed build of \`com.focusbloom.app\`, uninstall that older build once before installing \`$TAG\`. Future releases use this same permanent release keystore so in-app self-updates install directly in place.
+          ### Sideloading & Play Protect Note
+          Because FocusBloom is distributed outside Google Play and uses Android Accessibility + Device Admin to enforce strict app limits, **Google Play Protect** (especially Enhanced Fraud Protection on Android 14–15) may block the APK when opened from Chrome or a file manager:
+          1. If you see **"More details → Install anyway"**, tap it to proceed.
+          2. If Play Protect blocks without an "Install anyway" button, either install via USB (\`adb install focusbloom-release.apk\`) **or** open **Google Play Store → Profile icon → Play Protect → Gear icon**, turn off **Scan apps with Play Protect** for 30 seconds, install \`focusbloom-release.apk\`, and turn Play Protect right back on.
+          3. If upgrading from an older debug-signed build of \`com.focusbloom.app\`, uninstall that older build once first. All future releases from this repo share the same permanent release keystore for in-app updates.
 
           - **Version Code:** \`$VERSION_CODE\`
           - **SHA-256:** \`sha256: $SHA256\`
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" focusbloom-release.apk focusbloom-release.apk.sha256 manifest.json --clobber
-            gh release edit "$TAG" --title "Focus Blossom $TAG" --notes-file "$NOTES_FILE" --latest
+            gh release edit "$TAG" --title "FocusBloom $TAG" --notes-file "$NOTES_FILE" --latest
           else
             gh release create "$TAG" \
               focusbloom-release.apk \
               focusbloom-release.apk.sha256 \
               manifest.json \
-              --title "Focus Blossom $TAG" \
+              --title "FocusBloom $TAG" \
               --notes-file "$NOTES_FILE" \
               --latest
           fi

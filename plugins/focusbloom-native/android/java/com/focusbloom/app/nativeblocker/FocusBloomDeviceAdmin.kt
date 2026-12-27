@@ -27,9 +27,9 @@ class FocusBloomDeviceAdmin : DeviceAdminReceiver() {
 
     override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
         return if (BlockerEngine.isPlanActivelyLocked(context)) {
-            "Your Focus Blossom commitment is currently locked. Deactivating uninstall protection will weaken your shield."
+            "Your FocusBloom commitment is currently locked. Deactivating uninstall protection will weaken your shield."
         } else {
-            "Deactivating Focus Blossom uninstall protection."
+            "Deactivating FocusBloom uninstall protection."
         }
     }
 
@@ -218,7 +218,7 @@ class FocusBloomDeviceAdmin : DeviceAdminReceiver() {
                 releaseAllRestrictions(context)
                 val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
                 dpm.clearDeviceOwnerApp(context.packageName)
-                Pair(true, "Computer-Proof Mode removed. You can now manage or uninstall Focus Blossom normally.")
+                Pair(true, "Computer-Proof Mode removed. You can now manage or uninstall FocusBloom normally.")
             } catch (_: Exception) {
                 Pair(false, "Unable to remove Computer-Proof Mode right now. Please try again.")
             }

@@ -50,7 +50,7 @@ function upsertByName(list, componentName, entry) {
 }
 
 /**
- * Focus Blossom Expo Config Plugin
+ * FocusBloom Expo Config Plugin
  *
  * Guarantees `npx expo prebuild --platform android --clean` injects:
  * 1. All native Kotlin files under `com.focusbloom.app.nativeblocker`
@@ -79,7 +79,7 @@ const withFocusBloomNative = (config) => {
     resources.string = resources.string || [];
     const key = 'focusbloom_accessibility_description';
     const value =
-      'Allows Focus Blossom to step in when a blocked social app or website opens, track daily allowances accurately, and guard your locked commitment against tampering.';
+      'Allows FocusBloom to step in when a blocked social app or website opens, track daily allowances accurately, and guard your locked commitment against tampering.';
     const existing = resources.string.find((s) => s.$ && s.$.name === key);
     if (existing) {
       existing._ = value;
@@ -153,7 +153,7 @@ const withFocusBloomNative = (config) => {
     upsertByName(app.service, `${NATIVE_PKG}.AppBlockerService`, {
       $: {
         'android:name': `${NATIVE_PKG}.AppBlockerService`,
-        'android:label': 'Focus Blossom Shield',
+        'android:label': 'FocusBloom Shield',
         'android:permission': 'android.permission.BIND_ACCESSIBILITY_SERVICE',
         'android:exported': 'true',
       },
@@ -194,7 +194,7 @@ const withFocusBloomNative = (config) => {
     upsertByName(app.service, `${NATIVE_PKG}.FocusDnsVpnService`, {
       $: {
         'android:name': `${NATIVE_PKG}.FocusDnsVpnService`,
-        'android:label': 'Focus Blossom Domain Shield',
+        'android:label': 'FocusBloom Domain Shield',
         'android:permission': 'android.permission.BIND_VPN_SERVICE',
         'android:exported': 'false',
         'android:foregroundServiceType': 'specialUse',
@@ -218,7 +218,7 @@ const withFocusBloomNative = (config) => {
     upsertByName(app.service, `${NATIVE_PKG}.FocusBloomNotificationListener`, {
       $: {
         'android:name': `${NATIVE_PKG}.FocusBloomNotificationListener`,
-        'android:label': 'Focus Blossom Notification Silence',
+        'android:label': 'FocusBloom Notification Silence',
         'android:permission': 'android.permission.BIND_NOTIFICATION_LISTENER_SERVICE',
         'android:exported': 'true',
       },
@@ -233,7 +233,7 @@ const withFocusBloomNative = (config) => {
     upsertByName(app.receiver, `${NATIVE_PKG}.FocusBloomDeviceAdmin`, {
       $: {
         'android:name': `${NATIVE_PKG}.FocusBloomDeviceAdmin`,
-        'android:label': 'Focus Blossom Uninstall Protection',
+        'android:label': 'FocusBloom Uninstall Protection',
         'android:permission': 'android.permission.BIND_DEVICE_ADMIN',
         'android:exported': 'true',
       },

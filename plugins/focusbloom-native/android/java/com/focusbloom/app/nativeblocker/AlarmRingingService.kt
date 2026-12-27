@@ -188,7 +188,7 @@ class AlarmRingingService : Service() {
     }
 
     private fun buildAlarmUiIntent(): Intent {
-        // Deep-link directly into Focus Blossom's alarm mission screen!
+        // Deep-link directly into FocusBloom's alarm mission screen!
         return Intent(Intent.ACTION_VIEW, Uri.parse("focusbloom://alarm-ring")).apply {
             setPackage(packageName)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -204,7 +204,7 @@ class AlarmRingingService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val title = state?.label ?: "Focus Blossom Alarm"
+        val title = state?.label ?: "FocusBloom Alarm"
         val body = when (state?.kind) {
             "study_ping" -> "Tap now and enter your check-in code before the study alarm escalates."
             else -> "Complete your wake-up mission to turn off the alarm."

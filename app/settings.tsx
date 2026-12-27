@@ -91,7 +91,7 @@ export default function SettingsScreen() {
     }
     Alert.alert(
       'Remove Computer-Proof Mode?',
-      'After removing this, Focus Blossom can be uninstalled normally like any standard app.',
+      'After removing this, FocusBloom can be uninstalled normally like any standard app.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -127,7 +127,7 @@ export default function SettingsScreen() {
         setDownloadProgress(null);
         Alert.alert(
           'Allow Installing Updates',
-          'Android needs one quick switch turned on so Focus Blossom can install verified updates directly.',
+          'Android needs one quick switch turned on so FocusBloom can install verified updates directly.',
           [
             { text: 'Cancel', style: 'cancel' },
             {
@@ -196,7 +196,7 @@ export default function SettingsScreen() {
             See a “Restricted setting” message on Android 13–15?
           </Text>
           <Text style={[styles.caption, { color: colors.textSecondary, marginBottom: 8 }]}>
-            Because Focus Blossom is installed directly (outside the Play Store), Android locks this switch once for safety. Tap Open App Info below → tap the ⋮ menu at top right (or scroll down on Android 15) → Allow restricted settings, then return here.
+            Because FocusBloom is installed directly (outside the Play Store), Android locks this switch once for safety. Tap Open App Info below → tap the ⋮ menu at top right (or scroll down on Android 15) → Allow restricted settings, then return here.
           </Text>
           <Button
             title="Open App Info"
@@ -264,27 +264,27 @@ export default function SettingsScreen() {
         {/* Stage 1: Essential Shield (3 Steps) */}
         <Card header="Stage 1 — Essential Shield (3 Steps)" padding="md" style={styles.gap}>
           <Text style={[styles.caption, { color: colors.textSecondary, marginBottom: 8 }]}>
-            Turn these three on first so Focus Blossom can measure daily minutes and block social apps instantly.
+            Turn these three on first so FocusBloom can measure daily minutes and block social apps instantly.
           </Text>
           {renderStepRow({
             title: '1. App Time Tracking',
             description: 'Measures how many minutes you have used each app today (Usage Access).',
-            nextHint: 'Find Focus Blossom in the list and turn Allow usage access on.',
+            nextHint: 'Find FocusBloom in the list and turn Allow usage access on.',
             done: permissions.usageAccess,
             onPress: () => openUsageAccessSettings(),
           })}
           {renderStepRow({
             title: '2. Focus Shield',
             description: 'Steps in the second a blocked app, website, or tamper screen opens (Accessibility).',
-            nextHint: 'Tap Installed apps → Focus Blossom Shield → Turn on.',
+            nextHint: 'Tap Installed apps → FocusBloom Shield → Turn on.',
             done: permissions.accessibility,
             onPress: () => openAccessibilitySettings(),
             showRestrictedHelper: true,
           })}
           {renderStepRow({
             title: '3. Lock Screen Overlay',
-            description: 'Displays the calm Focus Blossom screen over blocked apps.',
-            nextHint: 'Find Focus Blossom and turn Allow display over other apps on.',
+            description: 'Displays the calm FocusBloom screen over blocked apps.',
+            nextHint: 'Find FocusBloom and turn Allow display over other apps on.',
             done: permissions.overlay,
             onPress: () => openOverlaySettings(),
           })}
@@ -297,15 +297,15 @@ export default function SettingsScreen() {
           </Text>
           {renderStepRow({
             title: '4. Uninstall Guard',
-            description: 'Blocks deleting Focus Blossom while your plan is locked (Device Admin — never wipes data).',
-            nextHint: 'Tap Activate on the Focus Blossom screen.',
+            description: 'Blocks deleting FocusBloom while your plan is locked (Device Admin — never wipes data).',
+            nextHint: 'Tap Activate on the FocusBloom screen.',
             done: permissions.deviceAdmin,
             onPress: () => requestDeviceAdmin(),
           })}
           {renderStepRow({
             title: '5. Notification Silence',
             description: 'Hides tempting notifications from blocked or time-up social apps.',
-            nextHint: 'Find Focus Blossom Notification Silence and turn Allow on.',
+            nextHint: 'Find FocusBloom Notification Silence and turn Allow on.',
             done: permissions.notificationAccess,
             onPress: () => openNotificationAccessSettings(),
             showRestrictedHelper: true,
@@ -315,8 +315,8 @@ export default function SettingsScreen() {
               ? '6. Stay Active in Background (Part 1 of 2)'
               : '6. Stay Active in Background',
             description: !permissions.postNotifications
-              ? 'Allow Focus Blossom notifications first so shield status and wake-up alarms can alert you.'
-              : 'Stops Android from putting Focus Blossom timers and wake-up alarms to sleep.',
+              ? 'Allow FocusBloom notifications first so shield status and wake-up alarms can alert you.'
+              : 'Stops Android from putting FocusBloom timers and wake-up alarms to sleep.',
             nextHint: !permissions.postNotifications
               ? 'Tap Allow on the notifications prompt, then tap Allow once more for battery.'
               : 'Tap Allow unrestricted battery use.',
@@ -402,7 +402,7 @@ export default function SettingsScreen() {
                   Before you set this up:
                 </Text>
                 <Text style={[styles.caption, { color: colors.textSecondary }]}>
-                  Android requires temporarily removing Google/work accounts during the one-time USB command (you can sign right back in immediately afterward). Android will also display a small “Managed by Focus Blossom” label in Settings.
+                  Android requires temporarily removing Google/work accounts during the one-time USB command (you can sign right back in immediately afterward). Android will also display a small “Managed by FocusBloom” label in Settings.
                 </Text>
               </View>
 
@@ -457,7 +457,7 @@ export default function SettingsScreen() {
             >
               <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
                 {updateInfo.updateAvailable
-                  ? `Focus Blossom v${updateInfo.latestVersion} available${
+                  ? `FocusBloom v${updateInfo.latestVersion} available${
                       updateInfo.apkSizeBytes ? ` · ${formatBytes(updateInfo.apkSizeBytes)}` : ''
                     }`
                   : updateInfo.statusMessage}
@@ -522,7 +522,7 @@ export default function SettingsScreen() {
         {/* Appearance Theme Selector (Synced to Native Block Overlay!) */}
         <Card header="Appearance" padding="md" style={styles.gap}>
           <Text style={[styles.caption, { color: colors.textSecondary, marginBottom: 10 }]}>
-            Applies to Focus Blossom and the full-screen blocking overlay.
+            Applies to FocusBloom and the full-screen blocking overlay.
           </Text>
           <View style={styles.themeRow}>
             {(['system', 'light', 'dark'] as ThemeMode[]).map((mode) => {

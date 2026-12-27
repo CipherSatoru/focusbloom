@@ -32,7 +32,7 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 
 /**
- * AppBlockerModule — React Native bridge for Focus Blossom native enforcement.
+ * AppBlockerModule — React Native bridge for FocusBloom native enforcement.
  */
 class AppBlockerModule(private val reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext) {
@@ -133,7 +133,7 @@ class AppBlockerModule(private val reactContext: ReactApplicationContext) :
                 putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
                 putExtra(
                     DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                    "Prevents impulsive uninstallation of Focus Blossom while your commitment plan is locked."
+                    "Prevents impulsive uninstallation of FocusBloom while your commitment plan is locked."
                 )
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
