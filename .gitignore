@@ -8,11 +8,13 @@ npm-debug.log
 .expo-shared/
 .expo-go/
 
-# Android
-android/app/build/
-android/app/src/main/java/com/focusbloom/BuildConfig.java
-android/local.properties
-android/gradle.properties
+# Android (generated via `npx expo prebuild --platform android --clean`)
+/android/
+*.apk
+*.apk.sha256
+manifest.json
+*.jks
+*.keystore
 
 # iOS
 ios/Pods/

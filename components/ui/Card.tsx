@@ -6,81 +6,65 @@ interface CardProps {
   children: React.ReactNode;
   style?: ViewStyle;
   header?: string;
+  headerRight?: React.ReactNode;
   headerStyle?: TextStyle;
   padding?: 'sm' | 'md' | 'lg';
-  elevated?: boolean;
-  variant?: 'default' | 'surface' | 'soft';
+  variant?: 'default' | 'soft' | 'danger' | 'primary';
 }
 
 export const Card: React.FC<CardProps> = ({
   children,
   style,
   header,
+  headerRight,
   headerStyle,
   padding = 'md',
-  elevated = false,
   variant = 'default',
 }) => {
   const { colors, theme } = useTheme();
 
-  const getPadding = () => {
-    switch (padding) {
-      case 'sm': return theme.spacing.sm;
-      case 'lg': return theme.spacing.lg;
-      default: return theme.spacing.md;
-    }
-  };
+  const pad =
+    padding === 'sm' ? 12 : padding === 'lg' ? 20 : 16;
 
-  const getVariantStyle = (): ViewStyle => {
-    switch (variant) {
-      case 'surface':
-        return {
-          backgroundColor: colors.surface,
-          borderColor: colors.border,
-        };
-      case 'soft':
-        return {
-          backgroundColor: colors.secondarySoft,
-          borderColor: colors.secondarySoft,
-        };
-      default:
-        return {
-          backgroundColor: colors.surface,
-          borderColor: colors.border,
-        };
-    }
-  };
+  const variantStyle: ViewStyle =
+    variant === 'soft'
+      ? { backgroundColor: colors.surfaceAlt, borderColor: colors.border }
+      : variant === 'danger'
+        ? { backgroundColor: colors.dangerSoft, borderColor: colors.danger }
+        : variant === 'primary'
+          ? { backgroundColor: colors.primarySoft, borderColor: colors.primary }
+          : { backgroundColor: colors.surface, borderColor: colors.border };
 
   return (
     <View
       style={[
         styles.card,
-        {
-          borderRadius: theme.radii.card,
-          padding: getPadding(),
-          borderWidth: 1,
-        },
-        elevated ? theme.shadows.md : undefined,
-        getVariantStyle(),
+        { borderRadius: theme.radii.card, padding: pad },
+        variantStyle,
         style,
       ]}
     >
-      {header && (
-        <Text
-          style={[
-            styles.header,
-            {
-              fontFamily: theme.typography.heading.fontFamily,
-              fontWeight: String(theme.typography.heading.fontWeight),
-              color: colors.textPrimary,
-              marginBottom: theme.spacing.sm,
-              fontSize: 18,
-            },
-            headerStyle,
-          ]}
-        >
-          {header}
-        </Text>
+      {(header || headerRight) && (
+        <View style={styles.headerRow}>
+          {header ? (
+            <Text
+              style={[
+                styles.header,
+                {
+                  fontFamily: theme.typography.heading.fontFamily,
+                  fontWeight: theme.typography.heading.fontWeight,
+                  color: colors.textPrimary,
+                },
+                headerStyle,
+              ]}
+            >
+              {header}
+            </Text>
+          ) : (
+            <View />
+          )}
+          {headerRight}
+        </View>
       )}
       {children}
     </View>
@@ -90,8 +74,16 @@ export const Card: React.FC<CardProps> = ({
 const styles = StyleSheet.create({
   card: {
     width: '100%',
+    borderWidth: 1,
+  },
+  headerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
   },
   header: {
-    width: '100%',
+    fontSize: 17,
+    lineHeight: 22,
   },
 });

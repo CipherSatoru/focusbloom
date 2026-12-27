@@ -1,0 +1,509 @@
+package com.focusbloom.app.nativeblocker
+
+import android.Manifest
+import android.app.Activity
+import android.app.AppOpsManager
+import android.app.admin.DevicePolicyManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import android.net.Uri
+import android.net.VpnService
+import android.os.Build
+import android.os.PowerManager
+import android.os.Process
+import android.provider.Settings
+import android.util.Base64
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.facebook.react.bridge.ActivityEventListener
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.BaseActivityEventListener
+import com.facebook.react.bridge.Promise
+import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.ReactContextBaseJavaModule
+import com.facebook.react.bridge.ReactMethod
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
+
+/**
+ * AppBlockerModule — React Native bridge for Focus Blossom native enforcement.
+ */
+class AppBlockerModule(private val reactContext: ReactApplicationContext) :
+    ReactContextBaseJavaModule(reactContext) {
+
+    companion object {
+        private const val REQ_VPN_CONSENT = 4812
+        private const val REQ_POST_NOTIF = 4813
+    }
+
+    private val bgExecutor = Executors.newSingleThreadExecutor()
+    private var pendingVpnPromise: Promise? = null
+
+    private val activityListener: ActivityEventListener = object : BaseActivityEventListener() {
+        override fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {
+            if (requestCode == REQ_VPN_CONSENT) {
+                val p = pendingVpnPromise
+                pendingVpnPromise = null
+                if (resultCode == Activity.RESULT_OK) {
+                    FocusDnsVpnService.start(reactContext)
+                    p?.resolve(true)
+                } else {
+                    p?.resolve(false)
+                }
+            }
+        }
+    }
+
+    init {
+        BlockerEngine.init(reactContext)
+        reactContext.addActivityEventListener(activityListener)
+    }
+
+    override fun getName(): String = "AppBlocker"
+
+    // ─── Permissions & Shield Health ───────────────────────────────────
+
+    @ReactMethod
+    fun checkPermissions(promise: Promise) {
+        try {
+            val map = Arguments.createMap().apply {
+                putBoolean("usageAccess", hasUsageAccess())
+                putBoolean("accessibility", isAccessibilityEnabled())
+                putBoolean("overlay", hasOverlayPermission())
+                putBoolean("notificationAccess", hasNotificationAccess())
+                putBoolean("deviceAdmin", FocusBloomDeviceAdmin.isAdminActive(reactContext))
+                putBoolean("deviceOwner", FocusBloomDeviceAdmin.isDeviceOwner(reactContext))
+                putBoolean("batteryOptimizationExempt", isBatteryOptimizationExempt())
+                putBoolean("postNotifications", hasPostNotificationsPermission())
+                putBoolean("vpnPrepared", VpnService.prepare(reactContext) == null)
+                putBoolean("vpnRunning", FocusDnsVpnService.isRunning)
+                putBoolean("canInstallPackages", canRequestPackageInstalls())
+                putInt("sdkInt", Build.VERSION.SDK_INT)
+            }
+            promise.resolve(map)
+        } catch (e: Exception) {
+            promise.reject("PERM_CHECK_ERR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun openUsageAccessSettings(promise: Promise) {
+        openSettingsIntent(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS), promise)
+    }
+
+    @ReactMethod
+    fun openAccessibilitySettings(promise: Promise) {
+        openSettingsIntent(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), promise)
+    }
+
+    @ReactMethod
+    fun openOverlaySettings(promise: Promise) {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${reactContext.packageName}")
+        )
+        openSettingsIntent(intent, promise)
+    }
+
+    @ReactMethod
+    fun openNotificationAccessSettings(promise: Promise) {
+        openSettingsIntent(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS), promise)
+    }
+
+    @ReactMethod
+    fun openAppInfoSettings(promise: Promise) {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${reactContext.packageName}")
+        )
+        openSettingsIntent(intent, promise)
+    }
+
+    @ReactMethod
+    fun requestDeviceAdmin(promise: Promise) {
+        try {
+            val adminComponent = FocusBloomDeviceAdmin.componentName(reactContext)
+            val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+                putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
+                putExtra(
+                    DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                    "Prevents impulsive uninstallation of Focus Blossom while your commitment plan is locked."
+                )
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            reactContext.startActivity(intent)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.resolve(false)
+        }
+    }
+
+    @ReactMethod
+    fun requestBatteryOptimizationExemption(promise: Promise) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val intent = Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:${reactContext.packageName}")
+                ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                reactContext.startActivity(intent)
+            }
+            promise.resolve(true)
+        } catch (e: Exception) {
+            openSettingsIntent(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS), promise)
+        }
+    }
+
+    @ReactMethod
+    fun requestPostNotificationsPermission(promise: Promise) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val activity = currentActivity
+                if (activity != null && !hasPostNotificationsPermission()) {
+                    ActivityCompat.requestPermissions(
+                        activity,
+                        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                        REQ_POST_NOTIF
+                    )
+                }
+            }
+            promise.resolve(true)
+        } catch (_: Exception) {
+            promise.resolve(false)
+        }
+    }
+
+    @ReactMethod
+    fun enableDnsVpn(promise: Promise) {
+        try {
+            val prepareIntent = VpnService.prepare(reactContext)
+            if (prepareIntent == null) {
+                FocusDnsVpnService.start(reactContext)
+                promise.resolve(true)
+            } else {
+                val activity = currentActivity
+                if (activity == null) {
+                    promise.resolve(false)
+                    return
+                }
+                pendingVpnPromise = promise
+                activity.startActivityForResult(prepareIntent, REQ_VPN_CONSENT)
+            }
+        } catch (e: Exception) {
+            promise.resolve(false)
+        }
+    }
+
+    @ReactMethod
+    fun disableDnsVpn(promise: Promise) {
+        val plan = BlockerEngine.getPlan(reactContext)
+        if (plan != null && plan.isLocked && plan.networkDnsShieldEnabled) {
+            promise.resolve(false)
+            return
+        }
+        FocusDnsVpnService.stop(reactContext)
+        promise.resolve(true)
+    }
+
+    @ReactMethod
+    fun clearDeviceOwner(promise: Promise) {
+        val (ok, msg) = FocusBloomDeviceAdmin.clearDeviceOwnerIfUnlocked(reactContext)
+        val res = Arguments.createMap().apply {
+            putBoolean("success", ok)
+            putString("message", msg)
+        }
+        promise.resolve(res)
+    }
+
+    // ─── Plan Commitment, Hydration, Focus Session & XP ────────────────
+
+    @ReactMethod
+    fun commitPlan(planJsonStr: String, promise: Promise) {
+        try {
+            val obj = JSONObject(planJsonStr)
+            val rulesObj = obj.optJSONObject("rules") ?: JSONObject()
+            val rulesMap = mutableMapOf<String, Int>()
+            val rKeys = rulesObj.keys()
+            while (rKeys.hasNext()) {
+                val k = rKeys.next()
+                rulesMap[k] = rulesObj.optInt(k, 0).coerceAtLeast(0)
+            }
+
+            val daysSet = mutableSetOf<Int>()
+            val daysArr = obj.optJSONArray("activeDaysOfWeek")
+            if (daysArr != null) {
+                for (i in 0 until daysArr.length()) {
+                    daysSet.add(daysArr.optInt(i))
+                }
+            }
+
+            val domainsSet = mutableSetOf<String>()
+            val domArr = obj.optJSONArray("customBlockedDomains")
+            if (domArr != null) {
+                for (i in 0 until domArr.length()) {
+                    val d = domArr.optString(i, "")
+                    if (d.isNotBlank()) domainsSet.add(d)
+                }
+            }
+
+            val lockPlan = obj.optBoolean("isLocked", false)
+            val dnsEnabled = obj.optBoolean("networkDnsShieldEnabled", false)
+
+            val (ok, msg) = BlockerEngine.commitOrUpdatePlan(
+                context = reactContext,
+                planId = obj.optString("planId", "plan-${System.currentTimeMillis()}"),
+                name = obj.optString("name", "Monthly Focus Plan"),
+                lockPlan = lockPlan,
+                strictMode = obj.optBoolean("strictMode", true),
+                blockAllSocial = obj.optBoolean("blockAllSocial", true),
+                freezeUpdatesWhileLocked = obj.optBoolean("freezeUpdatesWhileLocked", false),
+                networkDnsShieldEnabled = dnsEnabled,
+                durationDays = obj.optInt("durationDays", 30),
+                activeDaysOfWeek = daysSet,
+                rules = rulesMap,
+                customBlockedDomains = domainsSet
+            )
+
+            if (ok) {
+                ProtectionWatchdogService.ensureRunning(reactContext)
+                FocusBloomNotificationListener.sweepBlockedNow(reactContext)
+                if (dnsEnabled && VpnService.prepare(reactContext) == null) {
+                    FocusDnsVpnService.start(reactContext)
+                }
+            }
+
+            val res = Arguments.createMap().apply {
+                putBoolean("success", ok)
+                putString("message", msg)
+            }
+            promise.resolve(res)
+        } catch (e: Exception) {
+            promise.reject("COMMIT_PLAN_ERR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun getNativeSnapshot(promise: Promise) {
+        bgExecutor.execute {
+            try {
+                BlockerEngine.syncWithUsageEvents(reactContext)
+                val snap = BlockerEngine.getNativeSnapshotJson(reactContext)
+                promise.resolve(snap.toString())
+            } catch (e: Exception) {
+                promise.reject("SNAPSHOT_ERR", e.message, e)
+            }
+        }
+    }
+
+    @ReactMethod
+    fun startFocusSession(durationMinutes: Int, strict: Boolean, promise: Promise) {
+        try {
+            val session = BlockerEngine.startFocusSession(reactContext, durationMinutes, strict)
+            ProtectionWatchdogService.ensureRunning(reactContext)
+            FocusBloomNotificationListener.sweepBlockedNow(reactContext)
+            val res = Arguments.createMap().apply {
+                putString("sessionId", session.sessionId)
+                putBoolean("strict", session.strict)
+                putInt("targetDurationSeconds", session.targetDurationSeconds)
+            }
+            promise.resolve(res)
+        } catch (e: Exception) {
+            promise.reject("FOCUS_START_ERR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun endFocusSessionEarly(promise: Promise) {
+        val (ok, msg) = BlockerEngine.endFocusSessionEarly(reactContext)
+        val res = Arguments.createMap().apply {
+            putBoolean("success", ok)
+            putString("message", msg)
+        }
+        promise.resolve(res)
+    }
+
+    @ReactMethod
+    fun awardHabitXp(habitId: String, habitName: String, promise: Promise) {
+        val awarded = BlockerEngine.awardHabitXp(reactContext, habitId, habitName)
+        promise.resolve(awarded)
+    }
+
+    @ReactMethod
+    fun setThemePreference(mode: String, promise: Promise) {
+        BlockerEngine.setThemePreference(reactContext, mode)
+        promise.resolve(true)
+    }
+
+    @ReactMethod
+    fun startBlockingService(promise: Promise) {
+        ProtectionWatchdogService.ensureRunning(reactContext)
+        promise.resolve(true)
+    }
+
+    // ─── Installed Apps Discovery (with Real Icons, Excluding Essential System Apps) ─
+
+    @ReactMethod
+    fun getInstalledApps(promise: Promise) {
+        bgExecutor.execute {
+            try {
+                val pm = reactContext.packageManager
+                val launcherIntent = Intent(Intent.ACTION_MAIN, null).apply {
+                    addCategory(Intent.CATEGORY_LAUNCHER)
+                }
+                val resolved = pm.queryIntentActivities(launcherIntent, 0)
+                val seen = mutableSetOf<String>()
+                val arr = Arguments.createArray()
+
+                // Identify default home launcher so we never let user accidentally block their launcher
+                val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                val homePkg = pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                    ?.activityInfo?.packageName
+
+                for (info in resolved) {
+                    val pkg = info.activityInfo?.packageName ?: continue
+                    if (!seen.add(pkg)) continue
+                    if (SocialCatalog.isEssentialPackage(pkg)) continue
+                    if (pkg == homePkg || pkg == "com.android.settings") continue
+
+                    val label = info.loadLabel(pm)?.toString() ?: pkg
+                    val isSocial = SocialCatalog.matchesSocialHeuristic(pkg, label)
+                    val iconBase64 = try {
+                        drawableToBase64Png(info.loadIcon(pm))
+                    } catch (_: Exception) {
+                        null
+                    }
+
+                    val item = Arguments.createMap().apply {
+                        putString("packageName", pkg)
+                        putString("name", label)
+                        if (iconBase64 != null) putString("icon", iconBase64) else putNull("icon")
+                        putBoolean("isSocial", isSocial)
+                        putString("groupId", SocialCatalog.entryForPackage(pkg)?.groupId ?: "")
+                    }
+                    arr.pushMap(item)
+                }
+                promise.resolve(arr)
+            } catch (e: Exception) {
+                promise.reject("APPS_ERR", e.message, e)
+            }
+        }
+    }
+
+    // ─── Helpers ───────────────────────────────────────────────────────
+
+    private fun openSettingsIntent(intent: Intent, promise: Promise) {
+        try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            reactContext.startActivity(intent)
+            promise.resolve(true)
+        } catch (_: Exception) {
+            promise.resolve(false)
+        }
+    }
+
+    private fun hasUsageAccess(): Boolean {
+        return try {
+            val appOps = reactContext.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                appOps.unsafeCheckOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    Process.myUid(),
+                    reactContext.packageName
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                appOps.checkOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    Process.myUid(),
+                    reactContext.packageName
+                )
+            }
+            mode == AppOpsManager.MODE_ALLOWED
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isAccessibilityEnabled(): Boolean {
+        return try {
+            val enabled = Settings.Secure.getString(
+                reactContext.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            ) ?: return false
+            enabled.contains(reactContext.packageName) && enabled.contains("AppBlockerService")
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun hasOverlayPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Settings.canDrawOverlays(reactContext)
+        } else {
+            true
+        }
+    }
+
+    private fun hasNotificationAccess(): Boolean {
+        return try {
+            val enabled = Settings.Secure.getString(
+                reactContext.contentResolver,
+                "enabled_notification_listeners"
+            ) ?: return false
+            enabled.contains(reactContext.packageName)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isBatteryOptimizationExempt(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val pm = reactContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(reactContext.packageName) ?: false
+        } else {
+            true
+        }
+    }
+
+    private fun hasPostNotificationsPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                reactContext,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    private fun canRequestPackageInstalls(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            reactContext.packageManager.canRequestPackageInstalls()
+        } else {
+            true
+        }
+    }
+
+    private fun drawableToBase64Png(drawable: Drawable): String? {
+        val size = 64
+        val bitmap = if (drawable is BitmapDrawable && drawable.bitmap != null) {
+            Bitmap.createScaledBitmap(drawable.bitmap, size, size, true)
+        } else {
+            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            drawable.setBounds(0, 0, canvas.width, canvas.height)
+            drawable.draw(canvas)
+            bmp
+        }
+        val stream = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.PNG, 85, stream)
+        val encoded = Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
+        return "data:image/png;base64,$encoded"
+    }
+}
