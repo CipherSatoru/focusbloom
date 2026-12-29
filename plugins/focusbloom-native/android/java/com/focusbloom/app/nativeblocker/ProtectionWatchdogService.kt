@@ -83,6 +83,139 @@ class ProtectionWatchdogService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var receiverRegistered = false
     private var tickCounter = 0
+    private var lastFallbackForegroundPkg: String? = null
+    private var lastFallbackForegroundClass: String? = null
+    private var lastFallbackEventTs: Long = 0L
+    private var lastFallbackOverlayMs: Long = 0L
+
+    private val fallbackEnforceRunnable = object : Runnable {
+        override fun run() {
+            try {
+                // Only run fallback polling when AccessibilityService is unbound/paused
+                // (e.g. immediately after user force-stops and reopens FocusBloom!)
+                if (AppBlockerService.instance == null) {
+                    runUsageStatsFallbackEnforcement()
+                } else {
+                    lastFallbackForegroundPkg = null
+                    lastFallbackForegroundClass = null
+                    lastFallbackEventTs = 0L
+                }
+            } catch (_: Exception) {
+            }
+            handler.postDelayed(this, 1000L)
+        }
+    }
+
+    private fun runUsageStatsFallbackEnforcement() {
+        if (!BlockerEngine.isUserUnlocked(this)) return
+        val plan = BlockerEngine.getPlan(this)
+        val focus = BlockerEngine.getActiveFocusSession(this)
+        if (plan == null && focus == null) return
+
+        val pm = getSystemService(POWER_SERVICE) as? android.os.PowerManager
+        val km = getSystemService(KEYGUARD_SERVICE) as? android.app.KeyguardManager
+        if (pm?.isInteractive == false || km?.isKeyguardLocked == true) return
+
+        val topPkg = detectCurrentForegroundPackage() ?: return
+        if (topPkg == packageName || SocialCatalog.isEssentialPackage(topPkg)) return
+
+        // Keep ticking daily allowance accurately (1s per 1000ms poll) even while Accessibility is unbound
+        BlockerEngine.tickVisiblePackages(this, setOf(topPkg), 1)
+        val decision = BlockerEngine.evaluatePackageBlock(this, topPkg)
+        if (decision.blocked) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastFallbackOverlayMs < 900L) return
+            lastFallbackOverlayMs = now
+            BlockerEngine.recordBlockedAttempt(this, topPkg)
+            FocusBloomNotificationListener.sweepBlockedNow(this)
+            sendUserHome()
+            BlockOverlayManager.show(
+                context = this,
+                title = decision.displayTitle,
+                message = decision.detailMessage,
+                subtitleBadge = if (decision.reason == "focus_session") "Focus Session" else "Background Shield",
+                isTamperAlert = decision.reason == "clock_tamper",
+                onReturnHome = { sendUserHome() }
+            )
+        }
+    }
+
+    private fun sendUserHome() {
+        try {
+            val home = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_HOME)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(home)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun detectCurrentForegroundPackage(): String? {
+        return try {
+            val usm = getSystemService(Context.USAGE_STATS_SERVICE) as? android.app.usage.UsageStatsManager
+                ?: return lastFallbackForegroundPkg
+            val now = System.currentTimeMillis()
+            // Recover immediately if user rolled wall-clock backward while Accessibility was unbound
+            if (lastFallbackEventTs > now + 2_000L) {
+                lastFallbackEventTs = 0L
+                lastFallbackForegroundPkg = null
+                lastFallbackForegroundClass = null
+            }
+            // Use 60-minute lookback on cold start so already-open apps are caught immediately
+            val windowStart = if (lastFallbackEventTs > 0L) {
+                max(now - 60 * 60_000L, lastFallbackEventTs)
+            } else {
+                now - 60 * 60_000L
+            }
+            val events = usm.queryEvents(windowStart, now) ?: return lastFallbackForegroundPkg
+            val event = android.app.usage.UsageEvents.Event()
+            val isApi29Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+            var currentPkg = lastFallbackForegroundPkg
+            var currentCls = lastFallbackForegroundClass
+            var highestTs = lastFallbackEventTs
+
+            while (events.hasNextEvent()) {
+                events.getNextEvent(event)
+                if (event.timeStamp <= lastFallbackEventTs) continue
+                val pkg = event.packageName ?: continue
+                val evtCls = event.className
+                val isResumed = if (isApi29Plus) {
+                    event.eventType == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED
+                } else {
+                    @Suppress("DEPRECATION")
+                    event.eventType == android.app.usage.UsageEvents.Event.MOVE_TO_FOREGROUND
+                }
+                // Strictly use ACTIVITY_PAUSED (never ACTIVITY_STOPPED) and verify className so
+                // intra-app transitions (SplashActivity -> MainActivity) never clear the active app!
+                val isPaused = if (isApi29Plus) {
+                    event.eventType == android.app.usage.UsageEvents.Event.ACTIVITY_PAUSED
+                } else {
+                    @Suppress("DEPRECATION")
+                    event.eventType == android.app.usage.UsageEvents.Event.MOVE_TO_BACKGROUND
+                }
+                if (isResumed) {
+                    currentPkg = pkg
+                    currentCls = evtCls
+                    if (event.timeStamp > highestTs) highestTs = event.timeStamp
+                } else if (isPaused) {
+                    val sameActivity = evtCls.isNullOrEmpty() || currentCls.isNullOrEmpty() || evtCls == currentCls
+                    if (pkg == currentPkg && sameActivity) {
+                        currentPkg = null
+                        currentCls = null
+                    }
+                    if (event.timeStamp > highestTs) highestTs = event.timeStamp
+                }
+            }
+
+            lastFallbackForegroundPkg = currentPkg
+            lastFallbackForegroundClass = currentCls
+            lastFallbackEventTs = highestTs
+            currentPkg
+        } catch (_: Exception) {
+            lastFallbackForegroundPkg
+        }
+    }
 
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -175,6 +308,7 @@ class ProtectionWatchdogService : Service() {
         packageReceiverRegistered = true
 
         handler.post(heartbeatRunnable)
+        handler.postDelayed(fallbackEnforceRunnable, 1200L)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -194,6 +328,7 @@ class ProtectionWatchdogService : Service() {
     override fun onDestroy() {
         isRunning = false
         handler.removeCallbacks(heartbeatRunnable)
+        handler.removeCallbacks(fallbackEnforceRunnable)
         if (receiverRegistered) {
             try {
                 unregisterReceiver(screenStateReceiver)
@@ -300,18 +435,19 @@ class ProtectionWatchdogService : Service() {
 
     private fun checkAccessibilityHealth() {
         if (!BlockerEngine.isPlanActivelyLocked(this)) return
-        val enabled = try {
+        val settingEnabled = try {
             val services = Settings.Secure.getString(
                 contentResolver,
                 Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
             ) ?: ""
-            services.contains(packageName)
+            services.contains(packageName) && services.contains("AppBlockerService")
         } catch (_: Exception) {
             false
         }
+        val isBound = AppBlockerService.instance != null
 
         val nm = getSystemService(NotificationManager::class.java)
-        if (!enabled) {
+        if (!settingEnabled || !isBound) {
             val settingsIntent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -321,11 +457,23 @@ class ProtectionWatchdogService : Service() {
                 settingsIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
+            val title = if (settingEnabled && !isBound) {
+                "Focus Shield paused by Android"
+            } else {
+                "Focus Shield needs attention"
+            }
+            val text = if (settingEnabled && !isBound) {
+                "Background Shield is still blocking restricted apps. Tap to toggle FocusBloom Shield OFF and ON to restore instant tamper guard."
+            } else {
+                "Focus Shield was turned off. Background Shield is active — tap to re-enable instant protection."
+            }
             val alert = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_focus_shield)
-                .setContentTitle("Focus Shield needs attention")
-                .setContentText("Focus Shield was turned off. Tap to re-enable protection.")
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setOnlyAlertOnce(true)
                 .setContentIntent(pi)
                 .setAutoCancel(true)
                 .build()

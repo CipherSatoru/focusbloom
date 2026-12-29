@@ -235,14 +235,22 @@ test('Native modules enforce Device Admin result, precision tamper/browser guard
   const nativeDir = path.resolve('plugins/focusbloom-native/android/java/com/focusbloom/app/nativeblocker');
   const moduleKt = fs.readFileSync(path.join(nativeDir, 'AppBlockerModule.kt'), 'utf8');
   const serviceKt = fs.readFileSync(path.join(nativeDir, 'AppBlockerService.kt'), 'utf8');
+  const watchdogKt = fs.readFileSync(path.join(nativeDir, 'ProtectionWatchdogService.kt'), 'utf8');
   const catalogKt = fs.readFileSync(path.join(nativeDir, 'SocialCatalog.kt'), 'utf8');
   const updaterKt = fs.readFileSync(path.join(nativeDir, 'AppUpdaterModule.kt'), 'utf8');
+  const pluginJs = fs.readFileSync(path.resolve('plugins/focusbloom-native/index.js'), 'utf8');
   const adminXml = fs.readFileSync(path.resolve('plugins/focusbloom-native/android/res/xml/device_admin.xml'), 'utf8');
 
   assert.ok(moduleKt.includes('REQ_DEVICE_ADMIN'), 'Device Admin must use startActivityForResult');
+  assert.ok(moduleKt.includes('openDeviceAdminSettings'), 'Device Admin direct settings fallback must exist');
+  assert.ok(moduleKt.includes('accessibilityNeedsRebind'), 'Permissions must detect unbound AccessibilityService honestly');
+  assert.ok(pluginJs.includes('focusbloom_admin_description'), 'DeviceAdminReceiver must declare android:description for OEMs');
   assert.ok(adminXml.includes('<force-lock />'), 'device_admin.xml must include <force-lock /> for OEM compatibility');
+  assert.ok(serviceKt.includes('isRunningAppsSheetText'), 'Must guard OEM Running Apps / Active Apps bottom sheets');
+  assert.ok(serviceKt.includes('com.transsion.XOSLauncher'), 'Must monitor Transsion HiOS/XOS launcher Recents');
   assert.ok(serviceKt.includes('isStrictUrlBar'), 'Browser scanner must strictly inspect URL bar nodes');
   assert.ok(serviceKt.includes('hasOtherAppDetailHeader'), 'Settings guard must never block other apps');
+  assert.ok(watchdogKt.includes('runUsageStatsFallbackEnforcement'), 'Watchdog must enforce blocking via UsageStats when Accessibility is unbound');
   assert.ok(catalogKt.includes('EDUCATIONAL_ALLOWLIST_DOMAINS'), 'Educational sites allowlist must exist');
   assert.ok(updaterKt.includes('checkAndPrepareAutoUpdateAsync'), 'Auto-update background worker must exist');
 });

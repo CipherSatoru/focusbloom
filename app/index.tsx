@@ -57,9 +57,18 @@ export default function HomeScreen() {
   const installedApps = useStore((s) => s.installedApps);
   const updateInfo = useStore((s) => s.updateInfo);
   const autoUpdateStatus = useStore((s) => s.autoUpdateStatus);
-  const hydrating = useStore((s) => s.hydrating);
   const hydrateFromNative = useStore((s) => s.hydrateFromNative);
   const setGuideModalOpen = useStore((s) => s.setGuideModalOpen);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+
+  const handleManualRefresh = async () => {
+    setManualRefreshing(true);
+    try {
+      await hydrateFromNative();
+    } finally {
+      setManualRefreshing(false);
+    }
+  };
 
   // Quick Emergency Instant Lock modal state
   const [quickLockOpen, setQuickLockOpen] = useState(false);
@@ -204,8 +213,8 @@ export default function HomeScreen() {
         showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl
-            refreshing={hydrating}
-            onRefresh={hydrateFromNative}
+            refreshing={manualRefreshing}
+            onRefresh={handleManualRefresh}
             tintColor={colors.primary}
           />
         }
@@ -268,8 +277,30 @@ export default function HomeScreen() {
           </Card>
         )}
 
+        {/* Android Paused Accessibility After Stop Warning */}
+        {permissions.accessibilityNeedsRebind && (
+          <Card variant="danger" padding="md" style={styles.gap}>
+            <View style={styles.rowBetween}>
+              <View style={{ flex: 1, marginRight: 10 }}>
+                <Text style={[styles.cardTitle, { color: colors.dangerText }]}>
+                  Focus Shield Paused by Android
+                </Text>
+                <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 3 }]}>
+                  Background Shield is still blocking restricted apps. Toggle FocusBloom Shield OFF and ON once in Accessibility to restore instant tamper guard.
+                </Text>
+              </View>
+              <Button
+                title="Fix Now"
+                size="sm"
+                variant="danger"
+                onPress={() => router.push('/settings')}
+              />
+            </View>
+          </Card>
+        )}
+
         {/* Shield Setup Prompt (only shown when core shields are missing) */}
-        {shield.level === 'setup' && (
+        {shield.level === 'setup' && !permissions.accessibilityNeedsRebind && (
           <Card variant="accent" padding="md" style={styles.gap}>
             <View style={styles.rowBetween}>
               <View style={{ flex: 1, marginRight: 10 }}>
@@ -277,7 +308,7 @@ export default function HomeScreen() {
                   Finish Shield Setup ({shield.activeCount}/4)
                 </Text>
                 <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 3 }]}>
-                  Enable Accessibility, Usage Access, Overlay, and Uninstall Guard so limits stay airtight.
+                  Enable Accessibility, Usage Access, Overlay, and Uninstall Guard (greys out Uninstall) so limits stay airtight.
                 </Text>
               </View>
               <Button title="Set Up" size="sm" onPress={() => router.push('/settings')} />

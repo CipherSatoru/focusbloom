@@ -40,12 +40,21 @@ export default function LevelsScreen() {
   const habits = useStore((s) => s.habits);
   const alarms = useStore((s) => s.alarms);
   const dailyUsage = useStore((s) => s.dailyUsage);
-  const hydrating = useStore((s) => s.hydrating);
   const hydrateFromNative = useStore((s) => s.hydrateFromNative);
   const claimQuest = useStore((s) => s.claimQuest);
 
   const [tab, setTab] = useState<'quests' | 'badges' | 'stats'>('quests');
   const [claimingId, setClaimingId] = useState<string | null>(null);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+
+  const handleManualRefresh = async () => {
+    setManualRefreshing(true);
+    try {
+      await hydrateFromNative();
+    } finally {
+      setManualRefreshing(false);
+    }
+  };
 
   const rank = getBotanicalRank(snapshot.totalXp);
   const levelInfo = computeLevelFromXp(snapshot.totalXp);
@@ -93,8 +102,8 @@ export default function LevelsScreen() {
         showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl
-            refreshing={hydrating}
-            onRefresh={hydrateFromNative}
+            refreshing={manualRefreshing}
+            onRefresh={handleManualRefresh}
             tintColor={colors.primary}
           />
         }

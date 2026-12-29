@@ -20,6 +20,7 @@ export const isAndroidNative = Platform.OS === 'android' && Boolean(AppBlocker);
 const EMPTY_PERMISSIONS: PermissionStatus = {
   usageAccess: false,
   accessibility: false,
+  accessibilityNeedsRebind: false,
   overlay: false,
   notificationAccess: false,
   deviceAdmin: false,
@@ -102,6 +103,11 @@ export async function openNotificationAccessSettings(): Promise<boolean> {
 export async function openAppInfoSettings(): Promise<boolean> {
   if (!isAndroidNative) return false;
   return AppBlocker.openAppInfoSettings();
+}
+
+export async function openDeviceAdminSettings(): Promise<boolean> {
+  if (!isAndroidNative || !AppBlocker.openDeviceAdminSettings) return false;
+  return AppBlocker.openDeviceAdminSettings();
 }
 
 export async function requestDeviceAdmin(): Promise<boolean> {
@@ -474,7 +480,7 @@ export async function openExactAlarmSettings(): Promise<boolean> {
 
 export async function getCurrentAppVersion(): Promise<{ versionName: string; versionCode: number }> {
   if (!isAndroidNative || !AppUpdater) {
-    return { versionName: '2.1.0', versionCode: 4 };
+    return { versionName: '2.2.0', versionCode: 5 };
   }
   return AppUpdater.getCurrentVersion();
 }
@@ -484,8 +490,8 @@ export async function checkForAppUpdates(): Promise<UpdateCheckResult> {
     return {
       checked: true,
       updateAvailable: false,
-      currentVersion: '2.1.0',
-      latestVersion: '2.1.0',
+      currentVersion: '2.2.0',
+      latestVersion: '2.2.0',
       apkSizeBytes: 0,
       releaseNotes: '',
       hasChecksum: true,

@@ -35,6 +35,7 @@ import {
   getCurrentAppVersion,
   openAccessibilitySettings,
   openAppInfoSettings,
+  openDeviceAdminSettings,
   openExactAlarmSettings,
   openInstallUnknownAppsSettings,
   openNotificationAccessSettings,
@@ -67,7 +68,7 @@ export default function SettingsScreen() {
   const hydrateFromNative = useStore((s) => s.hydrateFromNative);
   const setGuideModalOpen = useStore((s) => s.setGuideModalOpen);
 
-  const [versionText, setVersionText] = useState('2.1.0');
+  const [versionText, setVersionText] = useState('2.2.0');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<UpdateDownloadProgress | null>(null);
@@ -89,8 +90,18 @@ export default function SettingsScreen() {
     await refreshPermissions();
     if (!active) {
       Alert.alert(
-        'Activate Uninstall Guard',
-        'On the Android screen that opens, tap "Activate this device admin app". This blocks uninstalling ONLY FocusBloom while your plan is locked (other apps can still be uninstalled freely).'
+        'Grey Out Uninstall Button',
+        'To disable Android’s Uninstall button for FocusBloom while locked, tap "Activate this device admin app". If your phone did not open the prompt, tap "Open Device Admin Settings" below and enable FocusBloom Uninstall Guard.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Open Device Admin Settings',
+            onPress: async () => {
+              await openDeviceAdminSettings();
+              await refreshPermissions();
+            },
+          },
+        ]
       );
     }
   };
@@ -232,17 +243,20 @@ export default function SettingsScreen() {
         <Card padding="md" style={styles.gap}>
           {renderPermRow(
             'Focus Shield (Accessibility)',
-            'Detects blocked apps and social URLs cleanly without breaking Chrome.',
+            permissions.accessibilityNeedsRebind
+              ? 'Paused by Android after stopping the app. Tap Re-enable, then toggle FocusBloom Shield OFF and ON once.'
+              : 'Detects blocked apps and social URLs cleanly without breaking Chrome.',
             permissions.accessibility,
             async () => {
               await openAccessibilitySettings();
               await refreshPermissions();
-            }
+            },
+            permissions.accessibilityNeedsRebind ? 'Re-enable' : undefined
           )}
           <View style={[styles.divider, { backgroundColor: colors.border }]} />
           {renderPermRow(
             'Usage Access',
-            'Tracks exact daily minutes for apps with time allowances.',
+            'Tracks exact daily minutes and powers Background Shield even if Accessibility is paused.',
             permissions.usageAccess,
             async () => {
               await openUsageAccessSettings();
@@ -262,7 +276,7 @@ export default function SettingsScreen() {
           <View style={[styles.divider, { backgroundColor: colors.border }]} />
           {renderPermRow(
             'Uninstall Guard (Device Admin)',
-            'Blocks uninstalling ONLY FocusBloom (even after reboot). Other apps stay uninstallable.',
+            'Greys out FocusBloom’s Uninstall button in Android Settings while locked. Other apps stay uninstallable.',
             permissions.deviceAdmin,
             permissions.deviceAdmin ? handleDeactivateDeviceAdmin : handleRequestDeviceAdmin,
             permissions.deviceAdmin ? (isLocked ? 'Locked' : 'Turn Off') : 'Activate'

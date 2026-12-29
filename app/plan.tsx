@@ -33,6 +33,9 @@ import { useStore } from '@/store';
 import {
   commitNativePlan,
   enableDnsVpn,
+  isAndroidNative,
+  openDeviceAdminSettings,
+  requestDeviceAdmin,
   saveStudentRoutines,
   syncOnlineSocialDomains,
 } from '@/native/FocusNative';
@@ -41,6 +44,7 @@ import {
   buildPlainEnglishPlanSummary,
   computePlanProgress,
   formatDaysRemaining,
+  formatDurationShort,
   formatMinutesLabel,
   formatMinutesOfDay,
 } from '@/utils/progression';
@@ -96,6 +100,21 @@ export default function PlanScreen() {
   const [saving, setSaving] = useState(false);
   const [syncingDomains, setSyncingDomains] = useState(false);
 
+  const committedPlanSyncKey = useMemo(() => {
+    if (!existingPlan) return 'none';
+    return JSON.stringify({
+      planId: existingPlan.planId,
+      isLocked: existingPlan.isLocked,
+      blockAllSocial: existingPlan.blockAllSocial,
+      freezeUpdatesWhileLocked: existingPlan.freezeUpdatesWhileLocked,
+      networkDnsShieldEnabled: existingPlan.networkDnsShieldEnabled,
+      durationDays: existingPlan.durationDays,
+      activeDaysOfWeek: existingPlan.activeDaysOfWeek,
+      rules: existingPlan.rules,
+      customBlockedDomains: existingPlan.customBlockedDomains,
+    });
+  }, [existingPlan]);
+
   useEffect(() => {
     if (existingPlan) {
       setBlockAllSocial(existingPlan.blockAllSocial);
@@ -113,7 +132,7 @@ export default function PlanScreen() {
       setRules(existingPlan.rules);
       setCustomDomains(existingPlan.customBlockedDomains);
     }
-  }, [existingPlan?.planId, existingPlan?.isLocked, existingPlan?.remainingCommitmentMs]);
+  }, [committedPlanSyncKey]);
 
   const installedByPkg = useMemo(() => {
     const map: Record<string, { name: string; icon: string | null }> = {};
@@ -137,9 +156,10 @@ export default function PlanScreen() {
       name: installedByPkg[pkg]?.name || appNamesByPkg[pkg] || pkg.split('.').pop() || pkg,
       icon: installedByPkg[pkg]?.icon || null,
       limitSec: rules[pkg],
+      usedSec: snapshot.usageSecondsToday[pkg] || 0,
       isLockedRule: Boolean(isLocked && existingPlan && pkg in existingPlan.rules),
     }));
-  }, [rules, installedByPkg, appNamesByPkg, isLocked, existingPlan]);
+  }, [rules, installedByPkg, appNamesByPkg, snapshot.usageSecondsToday, isLocked, existingPlan]);
 
   const planProgress = useMemo(() => {
     if (!isLocked || !existingPlan) return null;
@@ -186,7 +206,7 @@ export default function PlanScreen() {
     });
   };
 
-  const handleAddAllInstalledSocialApps = () => {
+  const applyAllInstalledSocialApps = (defaultSeconds: number) => {
     Haptics.selectionAsync().catch(() => {});
     setRules((prev) => {
       const next = { ...prev };
@@ -194,18 +214,32 @@ export default function PlanScreen() {
       if (socialCandidates.length > 0) {
         for (const app of socialCandidates) {
           if (!(app.packageName in next)) {
-            next[app.packageName] = 0;
+            const maxLocked = getLockedMaxSecondsForApp(app.packageName);
+            next[app.packageName] = maxLocked !== null ? Math.min(defaultSeconds, maxLocked) : defaultSeconds;
           }
         }
       } else {
         for (const def of DEFAULT_SOCIAL_APPS) {
           if (!(def.packageName in next)) {
-            next[def.packageName] = 0;
+            const maxLocked = getLockedMaxSecondsForApp(def.packageName);
+            next[def.packageName] = maxLocked !== null ? Math.min(defaultSeconds, maxLocked) : defaultSeconds;
           }
         }
       }
       return next;
     });
+  };
+
+  const handleAddAllInstalledSocialApps = () => {
+    Alert.alert(
+      'Default Daily Time for Social Apps',
+      'Would you like to give each social app a 30-minute daily allowance (which you can adjust per app before locking) or block them completely?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: '30m / day each', onPress: () => applyAllInstalledSocialApps(30 * 60) },
+        { text: 'Block completely (0m)', style: 'destructive', onPress: () => applyAllInstalledSocialApps(0) },
+      ]
+    );
   };
 
   const handleToggleDay = (dayId: number) => {
@@ -297,15 +331,7 @@ export default function PlanScreen() {
     await hydrateFromNative();
   };
 
-  const handleCommit = async (lockNow: boolean) => {
-    if (Object.keys(rules).length === 0 && !blockAllSocial && customDomains.length === 0) {
-      Alert.alert(
-        'Select at least one app or website',
-        'Tap "Add Apps" to pick the apps you want to block or limit first.'
-      );
-      return;
-    }
-
+  const executeCommit = async (lockNow: boolean) => {
     setSaving(true);
     try {
       const effectiveDurationToSend =
@@ -358,6 +384,47 @@ export default function PlanScreen() {
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleCommit = async (lockNow: boolean) => {
+    if (Object.keys(rules).length === 0 && !blockAllSocial && customDomains.length === 0) {
+      Alert.alert(
+        'Select at least one app or website',
+        'Tap "Add Apps" to pick the apps you want to block or limit first.'
+      );
+      return;
+    }
+
+    if (lockNow && !isLocked && isAndroidNative && !permissions.deviceAdmin) {
+      Alert.alert(
+        'Grey Out Uninstall Button First?',
+        'Uninstall Guard (Device Admin) is currently OFF. Turn it ON first so Android greys out FocusBloom’s Uninstall button during your locked plan.',
+        [
+          {
+            text: 'Activate Uninstall Guard',
+            onPress: async () => {
+              const active = await requestDeviceAdmin();
+              await refreshPermissions();
+              if (!active) {
+                await openDeviceAdminSettings();
+                await refreshPermissions();
+              }
+            },
+          },
+          {
+            text: 'Lock Without Uninstall Guard',
+            style: 'destructive',
+            onPress: () => {
+              executeCommit(true);
+            },
+          },
+          { text: 'Cancel', style: 'cancel' },
+        ]
+      );
+      return;
+    }
+
+    await executeCommit(lockNow);
   };
 
   const summaryText = useMemo(
@@ -526,9 +593,11 @@ export default function PlanScreen() {
                         <Text style={[styles.microSub, { color: colors.textMuted }]}>
                           {item.isLockedRule
                             ? maxLockedMins === 0
-                              ? 'Locked blocked · Tap to view'
-                              : `Locked max ${maxLockedMins}m/day · Tap to lower`
-                            : 'Tap to type or roll custom time'}
+                              ? 'Locked blocked'
+                              : `Locked max ${maxLockedMins}m/day${item.usedSec > 0 ? ` · ${formatDurationShort(item.usedSec)} used today` : ''}`
+                            : item.usedSec > 0
+                              ? `${formatDurationShort(item.usedSec)} used today · Pick daily limit below`
+                              : 'Pick daily usage time or Block below'}
                         </Text>
                       </View>
                     </View>
@@ -568,49 +637,73 @@ export default function PlanScreen() {
                     </View>
                   </TouchableOpacity>
 
-                  {isExpanded && (
-                    <View style={styles.editorBox}>
-                      {/* Quick Chips */}
-                      <View style={styles.quickChipsRow}>
-                        {[0, 15, 30, 45, 60].map((m) => {
-                          const disabledByLock = m > maxLockedMins;
-                          const selected = totalMins === m;
-                          return (
-                            <TouchableOpacity
-                              key={m}
-                              disabled={disabledByLock}
-                              onPress={() => handleUpdateAppSeconds(item.packageName, m * 60)}
+                  {/* Always-visible Quick Usage Time Selector + Custom Type/Roll toggle */}
+                  {!(item.isLockedRule && maxLockedMins === 0) && (
+                    <View style={[styles.quickChipsRow, { marginTop: 10 }]}>
+                      {[0, 15, 30, 60].map((m) => {
+                        const disabledByLock = m > maxLockedMins;
+                        const selected = totalMins === m;
+                        return (
+                          <TouchableOpacity
+                            key={m}
+                            disabled={disabledByLock}
+                            onPress={() => handleUpdateAppSeconds(item.packageName, m * 60)}
+                            style={[
+                              styles.quickChip,
+                              {
+                                backgroundColor: selected
+                                  ? m === 0
+                                    ? colors.danger
+                                    : colors.primary
+                                  : colors.surfaceAlt,
+                                opacity: disabledByLock ? 0.35 : 1,
+                              },
+                            ]}
+                          >
+                            <Text
                               style={[
-                                styles.quickChip,
+                                styles.quickChipText,
                                 {
-                                  backgroundColor: selected
+                                  color: selected
                                     ? m === 0
-                                      ? colors.danger
-                                      : colors.primary
-                                    : colors.surfaceAlt,
-                                  opacity: disabledByLock ? 0.35 : 1,
+                                      ? colors.onDanger
+                                      : colors.onPrimary
+                                    : colors.textPrimary,
                                 },
                               ]}
                             >
-                              <Text
-                                style={[
-                                  styles.quickChipText,
-                                  {
-                                    color: selected
-                                      ? m === 0
-                                        ? colors.onDanger
-                                        : colors.onPrimary
-                                      : colors.textPrimary,
-                                  },
-                                ]}
-                              >
-                                {m === 0 ? 'Block' : `${m}m`}
-                              </Text>
-                            </TouchableOpacity>
-                          );
-                        })}
-                      </View>
+                              {m === 0 ? 'Block' : `${m}m`}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                      <TouchableOpacity
+                        onPress={() =>
+                          setEditingAppPkg(isExpanded ? null : item.packageName)
+                        }
+                        style={[
+                          styles.quickChip,
+                          {
+                            backgroundColor: isExpanded ? colors.primarySoft : colors.surfaceAlt,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.quickChipText,
+                            {
+                              color: isExpanded ? colors.primaryText : colors.textSecondary,
+                            },
+                          ]}
+                        >
+                          {isExpanded ? 'Hide Custom' : 'Custom'}
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
 
+                  {isExpanded && !(item.isLockedRule && maxLockedMins === 0) && (
+                    <View style={styles.editorBox}>
                       {/* Type or Roll Exact Hours & Minutes */}
                       <TimeDurationPicker
                         compact
@@ -842,7 +935,11 @@ export default function PlanScreen() {
                     >
                       <Text style={[styles.domainChipText, { color: colors.textPrimary }]}>{dom}</Text>
                       {!lockedDom && (
-                        <TouchableOpacity onPress={() => handleRemoveDomain(dom)}>
+                        <TouchableOpacity
+                          onPress={() => handleRemoveDomain(dom)}
+                          hitSlop={8}
+                          accessibilityLabel={`Remove ${dom}`}
+                        >
                           <Text style={{ color: colors.textMuted, fontWeight: '700', marginLeft: 6 }}>
                             ×
                           </Text>
@@ -1125,51 +1222,105 @@ export default function PlanScreen() {
               filteredPickerApps.map((app) => {
                 const alreadyAdded = app.packageName in rules;
                 const lockedApp = Boolean(isLocked && existingPlan && app.packageName in existingPlan.rules);
+                const maxLockedSec = getLockedMaxSecondsForApp(app.packageName);
+                const maxLockedMins = maxLockedSec !== null ? Math.floor(maxLockedSec / 60) : 24 * 60;
+                const defaultAddSec = maxLockedSec !== null ? Math.min(30 * 60, maxLockedSec) : 30 * 60;
+                const curMins = alreadyAdded ? Math.round((rules[app.packageName] ?? 0) / 60) : Math.round(defaultAddSec / 60);
                 return (
-                  <TouchableOpacity
+                  <View
                     key={app.packageName}
-                    disabled={lockedApp}
-                    onPress={() => {
-                      Haptics.selectionAsync().catch(() => {});
-                      if (alreadyAdded) {
-                        handleRemoveApp(app.packageName);
-                      } else {
-                        setRules((prev) => ({ ...prev, [app.packageName]: 0 }));
-                      }
-                    }}
                     style={[
-                      styles.pickerRow,
+                      styles.pickerRowWrap,
                       { borderBottomColor: colors.border, opacity: lockedApp ? 0.55 : 1 },
                     ]}
                   >
-                    <AppAvatar name={app.name} iconUri={app.icon} size={36} />
-                    <View style={{ flex: 1 }}>
-                      <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
-                        {app.name}
-                      </Text>
-                      <Text style={[styles.microSub, { color: colors.textMuted }]}>
-                        {app.isSocial ? 'Social media' : 'Installed app'}
-                      </Text>
-                    </View>
-                    <View
-                      style={[
-                        styles.pickerStatusPill,
-                        {
-                          backgroundColor: alreadyAdded ? colors.primarySoft : colors.surface,
-                        },
-                      ]}
+                    <TouchableOpacity
+                      disabled={lockedApp}
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        if (alreadyAdded) {
+                          handleRemoveApp(app.packageName);
+                        } else {
+                          setRules((prev) => ({ ...prev, [app.packageName]: defaultAddSec }));
+                        }
+                      }}
+                      style={styles.pickerRowInner}
                     >
-                      <Text
-                        style={{
-                          fontSize: 12,
-                          fontWeight: '600',
-                          color: alreadyAdded ? colors.primaryText : colors.textSecondary,
-                        }}
+                      <AppAvatar name={app.name} iconUri={app.icon} size={36} />
+                      <View style={{ flex: 1 }}>
+                        <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
+                          {app.name}
+                        </Text>
+                        <Text style={[styles.microSub, { color: colors.textMuted }]}>
+                          {alreadyAdded
+                            ? `Daily limit: ${formatMinutesLabel(curMins)}`
+                            : app.isSocial
+                              ? 'Social media'
+                              : 'Installed app'}
+                        </Text>
+                      </View>
+                      <View
+                        style={[
+                          styles.pickerStatusPill,
+                          {
+                            backgroundColor: alreadyAdded ? colors.primarySoft : colors.surface,
+                          },
+                        ]}
                       >
-                        {lockedApp ? 'Locked' : alreadyAdded ? 'Added' : 'Add'}
-                      </Text>
-                    </View>
-                  </TouchableOpacity>
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            fontWeight: '600',
+                            color: alreadyAdded ? colors.primaryText : colors.textSecondary,
+                          }}
+                        >
+                          {lockedApp ? 'Locked' : alreadyAdded ? 'Added' : 'Add'}
+                        </Text>
+                      </View>
+                    </TouchableOpacity>
+
+                    {alreadyAdded && !lockedApp && (
+                      <View style={[styles.quickChipsRow, { marginTop: 8, paddingLeft: 48 }]}>
+                        {[0, 15, 30, 45, 60].map((m) => {
+                          const disabledByLock = m > maxLockedMins;
+                          const selected = curMins === m;
+                          return (
+                            <TouchableOpacity
+                              key={m}
+                              disabled={disabledByLock}
+                              onPress={() => handleUpdateAppSeconds(app.packageName, m * 60)}
+                              style={[
+                                styles.quickChip,
+                                {
+                                  backgroundColor: selected
+                                    ? m === 0
+                                      ? colors.danger
+                                      : colors.primary
+                                    : colors.surface,
+                                  opacity: disabledByLock ? 0.35 : 1,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.quickChipText,
+                                  {
+                                    color: selected
+                                      ? m === 0
+                                        ? colors.onDanger
+                                        : colors.onPrimary
+                                      : colors.textPrimary,
+                                  },
+                                ]}
+                              >
+                                {m === 0 ? 'Block' : `${m}m`}
+                              </Text>
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </View>
+                    )}
+                  </View>
                 );
               })
             )}
@@ -1290,12 +1441,14 @@ const styles = StyleSheet.create({
   filterRow: { flexDirection: 'row', gap: 8, marginBottom: 12 },
   filterChip: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 999 },
   filterChipText: { fontSize: 13, fontWeight: '600' },
-  pickerRow: {
+  pickerRowWrap: {
+    paddingVertical: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  pickerRowInner: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
-    paddingVertical: 12,
-    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   pickerStatusPill: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999 },
 });

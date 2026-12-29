@@ -567,7 +567,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         try {
             val info = getInstalledPackageInfo()
             val map = Arguments.createMap().apply {
-                putString("versionName", info.versionName ?: "2.1.0")
+                putString("versionName", info.versionName ?: "2.2.0")
                 putDouble("versionCode", getLongVersionCodeCompat(info).toDouble())
             }
             promise.resolve(map)
@@ -623,7 +623,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         executor.execute {
             try {
                 val installed = getInstalledPackageInfo()
-                val currentVersionName = installed.versionName ?: "2.1.0"
+                val currentVersionName = installed.versionName ?: "2.2.0"
                 val currentVersionCode = getLongVersionCodeCompat(installed)
 
                 val plan = BlockerEngine.getPlan(reactContext)
@@ -737,8 +737,8 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                 val res = Arguments.createMap().apply {
                     putBoolean("checked", false)
                     putBoolean("updateAvailable", false)
-                    putString("currentVersion", "2.1.0")
-                    putString("latestVersion", "2.1.0")
+                    putString("currentVersion", "2.2.0")
+                    putString("latestVersion", "2.2.0")
                     putDouble("apkSizeBytes", 0.0)
                     putString("releaseNotes", "")
                     putBoolean("hasChecksum", false)
@@ -896,6 +896,9 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         val installer = reactContext.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(reactContext.packageName)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            }
         }
         val sessionId = installer.createSession(params)
         val session = installer.openSession(sessionId)

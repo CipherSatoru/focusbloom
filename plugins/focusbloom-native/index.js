@@ -73,19 +73,26 @@ const withFocusBloomNative = (config) => {
     },
   ]);
 
-  // 2. Add strings.xml description for Accessibility Service
+  // 2. Add strings.xml descriptions for Accessibility Service & Device Admin Receiver
   config = withStringsXml(config, (modConfig) => {
     const resources = modConfig.modResults.resources;
     resources.string = resources.string || [];
-    const key = 'focusbloom_accessibility_description';
-    const value =
-      'Allows FocusBloom to step in when a blocked social app or website opens, track daily allowances accurately, and guard your locked commitment against tampering.';
-    const existing = resources.string.find((s) => s.$ && s.$.name === key);
-    if (existing) {
-      existing._ = value;
-    } else {
-      resources.string.push({ $: { name: key }, _: value });
-    }
+    const upsertString = (key, value) => {
+      const existing = resources.string.find((s) => s.$ && s.$.name === key);
+      if (existing) {
+        existing._ = value;
+      } else {
+        resources.string.push({ $: { name: key }, _: value });
+      }
+    };
+    upsertString(
+      'focusbloom_accessibility_description',
+      'Allows FocusBloom to step in when a blocked social app or website opens, track daily allowances accurately, and guard your locked commitment against tampering.'
+    );
+    upsertString(
+      'focusbloom_admin_description',
+      'Greys out FocusBloom’s Uninstall button while your strict plan is locked so you cannot impulsively delete the app. Other apps remain uninstallable.'
+    );
     return modConfig;
   });
 
@@ -230,11 +237,12 @@ const withFocusBloomNative = (config) => {
       ],
     });
 
-    // Device Admin / Device Owner Receiver
+    // Device Admin / Device Owner Receiver (greys out Uninstall button like FamiSafe when active)
     upsertByName(app.receiver, `${NATIVE_PKG}.FocusBloomDeviceAdmin`, {
       $: {
         'android:name': `${NATIVE_PKG}.FocusBloomDeviceAdmin`,
-        'android:label': 'FocusBloom Uninstall Protection',
+        'android:label': 'FocusBloom Uninstall Guard',
+        'android:description': '@string/focusbloom_admin_description',
         'android:permission': 'android.permission.BIND_DEVICE_ADMIN',
         'android:exported': 'true',
       },
@@ -248,7 +256,11 @@ const withFocusBloomNative = (config) => {
       ],
       'intent-filter': [
         {
-          action: [{ $: { 'android:name': 'android.app.action.DEVICE_ADMIN_ENABLED' } }],
+          action: [
+            { $: { 'android:name': 'android.app.action.DEVICE_ADMIN_ENABLED' } },
+            { $: { 'android:name': 'android.app.action.DEVICE_ADMIN_DISABLE_REQUESTED' } },
+            { $: { 'android:name': 'android.app.action.DEVICE_ADMIN_DISABLED' } },
+          ],
         },
       ],
     });

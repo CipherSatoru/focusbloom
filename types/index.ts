@@ -54,6 +54,7 @@ export interface NativeSnapshot {
 export interface PermissionStatus {
   usageAccess: boolean;
   accessibility: boolean;
+  accessibilityNeedsRebind?: boolean;
   overlay: boolean;
   notificationAccess: boolean;
   deviceAdmin: boolean;

@@ -60,7 +60,30 @@ class AppBlockerService : AccessibilityService() {
             "com.huawei.systemmanager",
             "com.oneplus.security",
             "com.iqoo.secure",
-            "com.vivo.permissionmanager"
+            "com.vivo.permissionmanager",
+            "com.transsion.phonemaster",
+            "com.transsion.powercenter",
+            "com.transsion.smartpanel",
+            "com.transsion.XOSLauncher",
+            "com.transsion.hilauncher",
+            "com.transsion.launcher",
+            "com.transsion.launcher3"
+        )
+
+        private val KNOWN_LAUNCHER_PACKAGES = setOf(
+            "com.transsion.XOSLauncher",
+            "com.transsion.hilauncher",
+            "com.transsion.launcher",
+            "com.transsion.launcher3",
+            "com.android.launcher3",
+            "com.google.android.apps.nexuslauncher",
+            "com.sec.android.app.launcher",
+            "com.miui.home",
+            "com.oppo.launcher",
+            "com.oplus.launcher",
+            "com.huawei.android.launcher",
+            "com.oneplus.launcher",
+            "com.bbk.launcher2"
         )
 
         private val FOCUS_APP_TOKENS = listOf(
@@ -96,16 +119,19 @@ class AppBlockerService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private var lastContentScanElapsedMs: Long = 0L
     private var cachedBrowserPackages: Set<String> = emptySet()
+    private var cachedLauncherPackages: Set<String> = KNOWN_LAUNCHER_PACKAGES
     private var browserCacheUpdatedElapsedMs: Long = 0L
     private var lastSettingsFocusAppElapsedMs: Long = 0L
 
     private val quotaTickRunnable = object : Runnable {
         override fun run() {
             try {
-                if (BlockerEngine.isPlanActivelyLocked(this@AppBlockerService) &&
-                    !ProtectionWatchdogService.isRunning
-                ) {
-                    ProtectionWatchdogService.ensureRunning(this@AppBlockerService)
+                if (BlockerEngine.isPlanActivelyLocked(this@AppBlockerService)) {
+                    if (!ProtectionWatchdogService.isRunning) {
+                        ProtectionWatchdogService.ensureRunning(this@AppBlockerService)
+                    }
+                    // Also check for lingering Running Apps / Active Apps sheets on tick
+                    checkAllWindowsForRunningAppsTamper()
                 }
                 tickVisibleWindowsIfInteractive()
             } catch (_: Exception) {
@@ -120,6 +146,7 @@ class AppBlockerService : AccessibilityService() {
         BlockerEngine.init(this)
         ProtectionWatchdogService.ensureRunning(this)
         refreshBrowserCache()
+        refreshLauncherCache()
         handler.removeCallbacks(quotaTickRunnable)
         handler.postDelayed(quotaTickRunnable, 1000L)
     }
@@ -134,23 +161,53 @@ class AppBlockerService : AccessibilityService() {
         // Keep running
     }
 
+    private fun refreshLauncherCache() {
+        try {
+            val pkgs = KNOWN_LAUNCHER_PACKAGES.toMutableSet()
+            val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PackageManager.MATCH_ALL else 0
+            packageManager.queryIntentActivities(homeIntent, flags)
+                .mapNotNull { it.activityInfo?.packageName }
+                .forEach { pkgs.add(it) }
+            cachedLauncherPackages = pkgs
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun isLauncherOrRecentsPackage(pkg: String): Boolean {
+        val lower = pkg.lowercase(Locale.ROOT)
+        return cachedLauncherPackages.contains(pkg) ||
+            lower.contains("launcher") ||
+            lower.contains("recents")
+    }
+
+    private fun isTamperMonitoredPackage(pkg: String): Boolean {
+        return TAMPER_MONITORED_PACKAGES.contains(pkg) || isLauncherOrRecentsPackage(pkg)
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
         val pkg = event.packageName?.toString() ?: return
         val className = event.className?.toString() ?: ""
         val type = event.eventType
 
-        if (pkg != "com.android.settings") {
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            pkg != "com.android.settings" &&
+            pkg != "com.android.systemui" &&
+            pkg != "android"
+        ) {
             lastSettingsFocusAppElapsedMs = 0L
         }
 
-        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+        val isTamperPkg = isTamperMonitoredPackage(pkg)
+        // NEVER throttle tamper-monitored packages (Settings, SystemUI, Launcher Running Apps sheet)
+        // so fast taps on "Stop" or "Uninstall" are caught with 0ms latency!
+        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && !isTamperPkg) {
             val now = SystemClock.elapsedRealtime()
             if (now - lastContentScanElapsedMs < CONTENT_THROTTLE_MS) return
 
-            val isTamperPkg = TAMPER_MONITORED_PACKAGES.contains(pkg)
             val isBrowserOrWebHost = isBrowserPackage(pkg) || isKnownWebHost(pkg)
-            if (!isTamperPkg && !isBrowserOrWebHost) return
+            if (!isBrowserOrWebHost) return
             lastContentScanElapsedMs = now
         }
 
@@ -162,8 +219,8 @@ class AppBlockerService : AccessibilityService() {
             }
         }
 
-        // 1. Check tamper guard first when a strict commitment is locked
-        if (TAMPER_MONITORED_PACKAGES.contains(pkg) && BlockerEngine.isPlanActivelyLocked(this)) {
+        // 1. Check tamper guard first with 0ms latency when a strict commitment is locked
+        if (isTamperPkg && BlockerEngine.isPlanActivelyLocked(this)) {
             if (checkTamperScreen(pkg, className)) {
                 return
             }
@@ -417,6 +474,123 @@ class AppBlockerService : AccessibilityService() {
         return sawOtherApp
     }
 
+    private fun isOemSecurityOrPowerPackage(pkg: String): Boolean {
+        return pkg.contains("permissioncontroller") ||
+            pkg.contains("securitycenter") ||
+            pkg.contains("safecenter") ||
+            pkg.contains("systemmanager") ||
+            pkg == "com.samsung.android.lool" ||
+            pkg == "com.samsung.android.sm" ||
+            pkg == "com.oneplus.security" ||
+            pkg == "com.iqoo.secure" ||
+            pkg == "com.vivo.permissionmanager" ||
+            pkg == "com.transsion.phonemaster" ||
+            pkg == "com.transsion.powercenter" ||
+            pkg == "com.transsion.smartpanel"
+    }
+
+    private fun isNormalNotificationShade(lowerText: String, lowerClass: String): Boolean {
+        val isExplicitFgs = lowerClass.contains("fgsmanager") ||
+            lowerText.contains("fgs_manager") ||
+            lowerText.contains("fgs_dialog")
+        if (isExplicitFgs) return false
+        return lowerText.contains("notification_stack_scroller") ||
+            lowerText.contains("qs_panel") ||
+            lowerText.contains("quick_settings_panel") ||
+            lowerText.contains("status_bar_container")
+    }
+
+    private fun isRunningAppsSheetText(lowerText: String, lowerClass: String, windowPkg: String): Boolean {
+        if (windowPkg == this.packageName) return false
+        if (windowPkg == "com.android.systemui" && isNormalNotificationShade(lowerText, lowerClass)) {
+            return false
+        }
+        val mentionsFocusApp = FOCUS_APP_TOKENS.any { lowerText.contains(it) }
+        if (!mentionsFocusApp) return false
+
+        val isExplicitFgs = lowerClass.contains("fgsmanager") ||
+            lowerText.contains("fgs_manager") ||
+            lowerText.contains("fgs_dialog")
+        if (isExplicitFgs) return true
+
+        // Require an explicit "stop" action together with running/active/battery sheet copy
+        // so normal Recents overview swiping or Home screens never false-trigger!
+        return lowerText.contains("stop") && (
+            lowerText.contains("running apps") ||
+                lowerText.contains("active apps") ||
+                lowerText.contains("still running") ||
+                lowerText.contains("running services") ||
+                lowerText.contains("running") ||
+                lowerText.contains("active") ||
+                lowerText.contains("background") ||
+                lowerText.contains("battery") ||
+                lowerText.contains("performance")
+            )
+    }
+
+    private fun findWindowRootForPackage(pkg: String): AccessibilityNodeInfo? {
+        try {
+            val active = rootInActiveWindow
+            if (active != null && active.packageName?.toString() == pkg) {
+                return active
+            }
+            windows?.forEach { win ->
+                val r = win.root ?: return@forEach
+                if (r.packageName?.toString() == pkg) {
+                    return r
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return null
+    }
+
+    private fun checkAllWindowsForRunningAppsTamper(
+        eventPkg: String = "",
+        eventClass: String = ""
+    ): Boolean {
+        if (!BlockerEngine.isPlanActivelyLocked(this)) return false
+        try {
+            val candidateRoots = mutableListOf<Pair<String, AccessibilityNodeInfo>>()
+            val seenRoots = mutableSetOf<AccessibilityNodeInfo>()
+
+            fun addIfEligible(r: AccessibilityNodeInfo?) {
+                if (r == null) return
+                val wPkg = r.packageName?.toString() ?: return
+                if (wPkg == this.packageName) return
+                val eligible = wPkg == "com.android.systemui" ||
+                    isLauncherOrRecentsPackage(wPkg) ||
+                    isOemSecurityOrPowerPackage(wPkg)
+                if (eligible && seenRoots.add(r)) {
+                    candidateRoots.add(Pair(wPkg, r))
+                }
+            }
+
+            addIfEligible(rootInActiveWindow)
+            windows?.forEach { win -> addIfEligible(win.root) }
+
+            for ((srcPkg, r) in candidateRoots) {
+                val txt = collectWindowTextAndIds(r, maxNodes = 260).lowercase(Locale.ROOT)
+                val clsForWindow = if (srcPkg == eventPkg) eventClass else ""
+                if (isRunningAppsSheetText(txt, clsForWindow, srcPkg)) {
+                    lastSettingsFocusAppElapsedMs = 0L
+                    BlockerEngine.recordTamperEvent(this, "running_apps_tamper", srcPkg)
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    performGlobalAction(GLOBAL_ACTION_HOME)
+                    ejectAndShowOverlay(
+                        title = "Protection is locked",
+                        message = "Stopping FocusBloom from Running Apps is blocked until your locked plan finishes.",
+                        badge = "Tamper Guard",
+                        isTamper = true
+                    )
+                    return true
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return false
+    }
+
     private fun checkTamperScreen(pkg: String, className: String): Boolean {
         val plan = BlockerEngine.getPlan(this) ?: return false
         if (!plan.isLocked || plan.remainingCommitmentMs <= 0L) {
@@ -424,15 +598,24 @@ class AppBlockerService : AccessibilityService() {
             return false
         }
 
-        // Self-heal watchdog immediately if stopped from Active Apps while locked
+        // Self-heal watchdog immediately if stopped from Active/Running Apps while locked
         if (!ProtectionWatchdogService.isRunning) {
             ProtectionWatchdogService.ensureRunning(this)
         }
 
-        val root = rootInActiveWindow
-        val snapshotText = collectWindowTextAndIds(root, maxNodes = 220)
-        val lowerText = snapshotText.lowercase(Locale.ROOT)
         val lowerClass = className.lowercase(Locale.ROOT)
+
+        // 1. SystemUI & OEM Launcher / Recents (HiOS/XOS "Running Apps", AOSP "Active Apps", One UI, MIUI):
+        //    Delegate directly to per-window checkAllWindowsForRunningAppsTamper BEFORE touching rootInActiveWindow,
+        //    so background SystemUI status-bar ticks while inside FocusBloom or Chrome NEVER scrape the active app!
+        if (pkg == "com.android.systemui" || isLauncherOrRecentsPackage(pkg)) {
+            return checkAllWindowsForRunningAppsTamper(eventPkg = pkg, eventClass = lowerClass)
+        }
+
+        // Resolve the exact window belonging to `pkg` (handles split-screen & floating OEM panels too!)
+        val root = findWindowRootForPackage(pkg) ?: return false
+        val snapshotText = collectWindowTextAndIds(root, maxNodes = 260)
+        val lowerText = snapshotText.lowercase(Locale.ROOT)
         val mentionsFocusApp = FOCUS_APP_TOKENS.any { lowerText.contains(it) }
         val nowElapsed = SystemClock.elapsedRealtime()
         val isSettingsApp = pkg == "com.android.settings"
@@ -449,6 +632,7 @@ class AppBlockerService : AccessibilityService() {
                 lowerText.contains("uninstall") ||
                 lowerText.contains("use focusbloom shield") ||
                 lowerText.contains("use focus blossom shield") ||
+                lowerText.contains("use service") ||
                 lowerText.contains("deactivate this device admin") ||
                 lowerText.contains("display over other apps") ||
                 lowerText.contains("usage access") ||
@@ -475,31 +659,6 @@ class AppBlockerService : AccessibilityService() {
             if ((isUnknownSources && (mentionsFocusApp || stickyOwnSettingsPage) && !hasDangerousAction) || isPackageInstallerUpgrade) {
                 return false
             }
-        }
-
-        // 1. SystemUI: ONLY block Android 13+ Active Apps / FGS Manager targeting FocusBloom
-        //    (NEVER block normal Notification Shade or stopping unrelated apps!)
-        if (pkg == "com.android.systemui") {
-            val isFgsDialog = (lowerClass.contains("fgsmanager") ||
-                lowerText.contains("fgs_manager") ||
-                lowerText.contains("fgs_dialog") ||
-                lowerText.contains("active apps") ||
-                (lowerText.contains("stop") && (lowerText.contains("running") ||
-                    lowerText.contains("active") ||
-                    lowerText.contains("background")))) && mentionsFocusApp
-            if (isFgsDialog) {
-                lastSettingsFocusAppElapsedMs = 0L
-                BlockerEngine.recordTamperEvent(this, "systemui_fgs_tamper", "$pkg/$className")
-                performGlobalAction(GLOBAL_ACTION_BACK)
-                ejectAndShowOverlay(
-                    title = "Protection is locked",
-                    message = "Stopping FocusBloom from Active Apps is blocked during a locked plan.",
-                    badge = "Tamper Guard",
-                    isTamper = true
-                )
-                return true
-            }
-            return false
         }
 
         // 1b. Android VPN dialogs (disconnect / override FocusBloom DNS shield)
@@ -539,19 +698,21 @@ class AppBlockerService : AccessibilityService() {
             return false
         }
 
-        // 3. PermissionController / OEM Security Centers: ONLY block when directly targeting FocusBloom!
-        if (pkg.contains("permissioncontroller") || pkg.contains("securitycenter") ||
-            pkg.contains("safecenter") || pkg.contains("systemmanager")
-        ) {
-            if (mentionsFocusApp && (DANGEROUS_UNINSTALL_KEYWORDS.any { lowerText.contains(it) } ||
-                    lowerText.contains("accessibility") || lowerText.contains("device admin"))
-            ) {
+        // 3. PermissionController / OEM Security & Power Managers (incl. Transsion Phone Master & Power Center):
+        //    ONLY block when directly targeting FocusBloom!
+        if (isOemSecurityOrPowerPackage(pkg)) {
+            val dangerousOemAction = isRunningAppsSheetText(lowerText, lowerClass, pkg) ||
+                (mentionsFocusApp && (DANGEROUS_UNINSTALL_KEYWORDS.any { lowerText.contains(it) } ||
+                    lowerText.contains("freeze") ||
+                    lowerText.contains("accessibility") ||
+                    lowerText.contains("device admin")))
+            if (dangerousOemAction) {
                 lastSettingsFocusAppElapsedMs = 0L
                 BlockerEngine.recordTamperEvent(this, "oem_security_tamper", "$pkg/$className")
                 performGlobalAction(GLOBAL_ACTION_BACK)
                 ejectAndShowOverlay(
                     title = "Protection is locked",
-                    message = "FocusBloom permissions cannot be revoked while your plan is locked.",
+                    message = "FocusBloom permissions and background protection cannot be changed while your plan is locked.",
                     badge = "Tamper Guard",
                     isTamper = true
                 )
@@ -618,6 +779,9 @@ class AppBlockerService : AccessibilityService() {
                         lowerClass.contains("installedappdetails") ||
                         lowerText.contains("deactivate this device admin")))) &&
                     (DANGEROUS_UNINSTALL_KEYWORDS.any { lowerText.contains(it) } ||
+                        lowerText.contains("use service") ||
+                        lowerText.contains("accessibility") ||
+                        lowerText.contains("shortcut") ||
                         lowerText.contains("device admin") ||
                         lowerClass.contains("deviceadmin") ||
                         lowerClass.contains("accessibility")) ->

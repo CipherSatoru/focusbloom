@@ -155,7 +155,13 @@ export const useStore = create<AppState>()(
               getAutoUpdateStatus(),
             ]);
 
-          if (isAndroidNative && (snap.plan?.isLocked || snap.activeFocusSession)) {
+          if (
+            isAndroidNative &&
+            (snap.plan?.isLocked ||
+              snap.plan?.blockAllSocial ||
+              (snap.plan && Object.keys(snap.plan.rules || {}).length > 0) ||
+              snap.activeFocusSession)
+          ) {
             startBlockingService().catch(() => {});
           }
 
