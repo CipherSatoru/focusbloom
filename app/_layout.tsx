@@ -1,79 +1,82 @@
-import React, { useEffect } from 'react';
-import { AppState, Linking } from 'react-native';
-import { Stack, useRouter, usePathname } from 'expo-router';
+import React, { useEffect, useRef } from 'react';
+import { AppState, AppStateStatus } from 'react-native';
+import { Stack, usePathname, useRouter } from 'expo-router';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
 import { useStore } from '@/store';
+import { AppDrawer } from '@/components/AppDrawer';
+import { OnboardingGuide } from '@/components/OnboardingGuide';
+import { RestrictedSettingsGuideModal } from '@/components/RestrictedSettingsGuideModal';
 
 function RootNavigator() {
+  const { colors } = useTheme();
   const router = useRouter();
   const pathname = usePathname();
-  const { colors } = useTheme();
   const hydrateFromNative = useStore((s) => s.hydrateFromNative);
-  const refreshRingingState = useStore((s) => s.refreshRingingState);
   const loadInstalledApps = useStore((s) => s.loadInstalledApps);
-  const runUpdateCheck = useStore((s) => s.runUpdateCheck);
+  const checkUpdates = useStore((s) => s.checkUpdates);
+  const runBackgroundAutoUpdateCheck = useStore((s) => s.runBackgroundAutoUpdateCheck);
   const ringingAlarm = useStore((s) => s.ringingAlarm);
-  const activeFocus = useStore((s) => s.snapshot.activeFocusSession);
+  const restrictedGuideOpen = useStore((s) => s.restrictedGuideOpen);
+  const setRestrictedGuideOpen = useStore((s) => s.setRestrictedGuideOpen);
+  const appStateRef = useRef<AppStateStatus>(AppState.currentState);
 
   useEffect(() => {
     hydrateFromNative();
     loadInstalledApps();
-    runUpdateCheck().catch(() => {});
+    // Silently check and stage updates in background (never auto-pops OS installer in a loop)
+    checkUpdates(true).catch(() => {});
+    runBackgroundAutoUpdateCheck().catch(() => {});
 
-    const appSub = AppState.addEventListener('change', (state) => {
-      if (state === 'active') {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (appStateRef.current.match(/inactive|background/) && nextState === 'active') {
+        hydrateFromNative();
+        runBackgroundAutoUpdateCheck().catch(() => {});
+      }
+      appStateRef.current = nextState;
+    });
+
+    const interval = setInterval(() => {
+      if (AppState.currentState === 'active') {
         hydrateFromNative();
       }
-    });
-
-    // Listen to deep links (e.g. focusbloom://alarm-ring while app is already foregrounded)
-    const urlSub = Linking.addEventListener('url', () => {
-      hydrateFromNative();
-    });
+    }, 5000);
 
     return () => {
-      appSub.remove();
-      urlSub.remove();
+      sub.remove();
+      clearInterval(interval);
     };
-  }, []);
-
-  // Poll ringing state every 3s while an active focus session is running so in-app Study Check-Ins pin immediately
-  useEffect(() => {
-    if (!activeFocus) return;
-    const id = setInterval(() => {
-      refreshRingingState().catch(() => {});
-    }, 3000);
-    return () => clearInterval(id);
-  }, [activeFocus?.sessionId]);
+  }, [hydrateFromNative, loadInstalledApps, checkUpdates, runBackgroundAutoUpdateCheck]);
 
   useEffect(() => {
-    if (ringingAlarm && pathname !== '/alarm-ring') {
-      router.replace('/alarm-ring');
+    if (ringingAlarm?.active && pathname !== '/alarm-ring') {
+      router.push('/alarm-ring');
     }
-  }, [ringingAlarm, pathname]);
+  }, [ringingAlarm?.active, pathname, router]);
 
   return (
-    <Stack
-      screenOptions={{
-        headerShown: false,
-        contentStyle: { backgroundColor: colors.background },
-        animation: 'fade',
-      }}
-    >
-      <Stack.Screen name="index" />
-      <Stack.Screen name="plan" />
-      <Stack.Screen name="focus" />
-      <Stack.Screen name="progress" />
-      <Stack.Screen name="settings" options={{ animation: 'slide_from_right' }} />
-      <Stack.Screen
-        name="alarm-ring"
-        options={{
+    <>
+      <Stack
+        screenOptions={{
+          headerShown: false,
+          contentStyle: { backgroundColor: colors.background },
           animation: 'fade',
-          gestureEnabled: false,
         }}
+      >
+        <Stack.Screen name="index" />
+        <Stack.Screen name="plan" />
+        <Stack.Screen name="focus" />
+        <Stack.Screen name="progress" />
+        <Stack.Screen name="settings" />
+        <Stack.Screen name="alarm-ring" options={{ gestureEnabled: false }} />
+      </Stack>
+      <AppDrawer />
+      <OnboardingGuide />
+      <RestrictedSettingsGuideModal
+        visible={restrictedGuideOpen}
+        onClose={() => setRestrictedGuideOpen(false)}
       />
-    </Stack>
+    </>
   );
 }
 

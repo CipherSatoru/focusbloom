@@ -3,24 +3,21 @@ import {
   TouchableOpacity,
   Text,
   StyleSheet,
+  ActivityIndicator,
   ViewStyle,
   TextStyle,
-  View,
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { useTheme } from '@/theme/ThemeProvider';
 
-export type ButtonVariant = 'primary' | 'secondary' | 'outline' | 'ghost' | 'danger';
-export type ButtonSize = 'sm' | 'md' | 'lg';
-
 interface ButtonProps {
   title: string;
   onPress: () => void;
-  variant?: ButtonVariant;
-  size?: ButtonSize;
+  variant?: 'primary' | 'secondary' | 'outline' | 'ghost' | 'danger';
+  size?: 'sm' | 'md' | 'lg';
   disabled?: boolean;
+  loading?: boolean;
   fullWidth?: boolean;
-  icon?: React.ReactNode;
   style?: ViewStyle;
   textStyle?: TextStyle;
 }
@@ -31,94 +28,99 @@ export const Button: React.FC<ButtonProps> = ({
   variant = 'primary',
   size = 'md',
   disabled = false,
+  loading = false,
   fullWidth = false,
-  icon,
   style,
   textStyle,
 }) => {
   const { colors, theme } = useTheme();
 
   const handlePress = () => {
-    if (disabled) return;
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    if (disabled || loading) return;
+    Haptics.selectionAsync().catch(() => {});
     onPress();
   };
 
-  const containerBg: ViewStyle =
+  const bg =
     variant === 'primary'
-      ? { backgroundColor: colors.primary, borderWidth: 0 }
+      ? colors.primary
       : variant === 'secondary'
-        ? { backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.borderStrong }
-        : variant === 'outline'
-          ? { backgroundColor: 'transparent', borderWidth: 1.5, borderColor: colors.borderStrong }
-          : variant === 'danger'
-            ? { backgroundColor: colors.danger, borderWidth: 0 }
-            : { backgroundColor: 'transparent', borderWidth: 0 };
+        ? colors.primarySoft
+        : variant === 'danger'
+          ? colors.danger
+          : 'transparent';
 
-  const labelColor =
+  const fg =
     variant === 'primary'
-      ? colors.primaryOnFill
-      : variant === 'danger'
-        ? '#FFFFFF'
-        : variant === 'ghost'
-          ? colors.textSecondary
-          : colors.textPrimary;
+      ? colors.onPrimary
+      : variant === 'secondary'
+        ? colors.primaryText
+        : variant === 'danger'
+          ? colors.onDanger
+          : variant === 'outline'
+            ? colors.textPrimary
+            : colors.primaryText;
 
-  const sizePad: ViewStyle =
-    size === 'sm'
-      ? { paddingHorizontal: 14, paddingVertical: 8, minHeight: 36 }
-      : size === 'lg'
-        ? { paddingHorizontal: 22, paddingVertical: 15, minHeight: 52 }
-        : { paddingHorizontal: 18, paddingVertical: 12, minHeight: 44 };
+  const borderColor =
+    variant === 'outline' ? colors.borderStrong : 'transparent';
 
-  const fontSize = size === 'sm' ? 13 : size === 'lg' ? 16 : 15;
+  const padV = size === 'sm' ? 8 : size === 'lg' ? 14 : 11;
+  const padH = size === 'sm' ? 14 : size === 'lg' ? 22 : 18;
+  const fontSize = size === 'sm' ? 13 : size === 'lg' ? 15 : 14;
 
   return (
     <TouchableOpacity
       onPress={handlePress}
-      disabled={disabled}
-      activeOpacity={0.78}
+      disabled={disabled || loading}
+      activeOpacity={0.8}
       style={[
         styles.button,
         {
-          borderRadius: theme.radii.button,
-          opacity: disabled ? 0.48 : 1,
-          width: fullWidth ? '100%' : undefined,
+          backgroundColor: bg,
+          borderColor,
+          borderWidth: variant === 'outline' ? 1 : 0,
+          paddingVertical: padV,
+          paddingHorizontal: padH,
+          opacity: disabled ? 0.45 : 1,
         },
-        containerBg,
-        sizePad,
+        fullWidth && styles.fullWidth,
         style,
       ]}
     >
-      {icon && <View style={styles.iconWrap}>{icon}</View>}
-      <Text
-        style={[
-          styles.text,
-          {
-            color: labelColor,
-            fontFamily: theme.typography.bodyMedium.fontFamily,
-            fontWeight: theme.typography.bodyMedium.fontWeight,
-            fontSize,
-          },
-          textStyle,
-        ]}
-      >
-        {title}
-      </Text>
+      {loading ? (
+        <ActivityIndicator size="small" color={fg} />
+      ) : (
+        <Text
+          style={[
+            styles.text,
+            {
+              color: fg,
+              fontSize,
+              fontFamily: theme.typography.bodyMedium.fontFamily,
+            },
+            textStyle,
+          ]}
+        >
+          {title}
+        </Text>
+      )}
     </TouchableOpacity>
   );
 };
 
 const styles = StyleSheet.create({
   button: {
-    flexDirection: 'row',
+    borderRadius: 999,
     alignItems: 'center',
     justifyContent: 'center',
+    flexDirection: 'row',
+    minHeight: 40,
+  },
+  fullWidth: {
+    width: '100%',
   },
   text: {
-    textAlign: 'center',
-  },
-  iconWrap: {
-    marginRight: 8,
+    fontWeight: '600',
+    letterSpacing: 0.1,
   },
 });

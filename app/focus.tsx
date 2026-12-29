@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -10,48 +10,45 @@ import {
   Alert,
   Modal,
 } from 'react-native';
-import { useLocalSearchParams, useRouter } from 'expo-router';
-import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as Haptics from 'expo-haptics';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { CameraView, useCameraPermissions } from 'expo-camera';
 import { useTheme } from '@/theme/ThemeProvider';
 import { Header } from '@/components/Header';
 import { BottomNav } from '@/components/BottomNav';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
+import { ProgressBar } from '@/components/ui/ProgressBar';
+import { TimeDurationPicker } from '@/components/ui/TimeDurationPicker';
 import {
+  ClockIcon,
   BellIcon,
   BookIcon,
   CheckIcon,
-  ClockIcon,
   PlusIcon,
   QrCodeIcon,
+  ChevronDownIcon,
+  TrashIcon,
 } from '@/components/icons/Icons';
 import { useStore } from '@/store';
+import type { AlarmDifficulty, AlarmMissionType, WakeAlarm } from '@/types';
 import {
   configureStudyPing,
   deleteStudentAlarm,
-  endNativeFocusSessionEarly,
+  endFocusSessionEarly,
+  openExactAlarmSettings,
+  respondToStudyPing,
   saveStudentAlarm,
-  startNativeFocusSession,
-  triggerTestAlarmNow,
-  triggerTestStudyPing,
+  startFocusSessionSeconds,
+  testRingStudentAlarm,
 } from '@/native/FocusNative';
-import { AlarmMissionType, MathDifficulty, StudentAlarm } from '@/types';
 import {
-  formatAlarmTime,
-  formatClockTimer,
-  getDaysUntilDate,
+  daysUntilIsoDate,
+  formatCountdownClock,
+  formatTime12h,
 } from '@/utils/progression';
 
-const STUDY_PRESETS = [15, 25, 45, 60];
-const PING_INTERVALS = [
-  { label: 'Off', min: 0 },
-  { label: '15m', min: 15 },
-  { label: '20m', min: 20 },
-  { label: '30m', min: 30 },
-  { label: '45m', min: 45 },
-];
-const DAY_CHIPS = [
+const WEEKDAYS = [
   { id: 1, short: 'S' },
   { id: 2, short: 'M' },
   { id: 3, short: 'T' },
@@ -62,267 +59,257 @@ const DAY_CHIPS = [
 ];
 
 export default function FocusScreen() {
-  const router = useRouter();
-  const params = useLocalSearchParams<{ tab?: string }>();
   const { colors, theme } = useTheme();
-
+  const insets = useSafeAreaInsets();
   const snapshot = useStore((s) => s.snapshot);
   const alarms = useStore((s) => s.alarms);
+  const studyPing = useStore((s) => s.studyPing);
+  const canScheduleExactAlarms = useStore((s) => s.canScheduleExactAlarms);
   const habits = useStore((s) => s.habits);
-  const examGoals = useStore((s) => s.examGoals);
-  const studyPingIntervalMin = useStore((s) => s.studyPingIntervalMin);
-  const setStudyPingIntervalMin = useStore((s) => s.setStudyPingIntervalMin);
-  const strictFocusDefault = useStore((s) => s.strictFocusDefault);
-  const setStrictFocusDefault = useStore((s) => s.setStrictFocusDefault);
+  const examCountdowns = useStore((s) => s.examCountdowns);
   const hydrateFromNative = useStore((s) => s.hydrateFromNative);
-  const refreshAlarmsAndRoutines = useStore((s) => s.refreshAlarmsAndRoutines);
-  const toggleHabitToday = useStore((s) => s.toggleHabitToday);
+  const refreshAlarmsAndStudentState = useStore((s) => s.refreshAlarmsAndStudentState);
   const addHabit = useStore((s) => s.addHabit);
   const deleteHabit = useStore((s) => s.deleteHabit);
-  const addExamGoal = useStore((s) => s.addExamGoal);
-  const deleteExamGoal = useStore((s) => s.deleteExamGoal);
+  const toggleHabitToday = useStore((s) => s.toggleHabitToday);
+  const addExamCountdown = useStore((s) => s.addExamCountdown);
+  const deleteExamCountdown = useStore((s) => s.deleteExamCountdown);
 
-  const [subTab, setSubTab] = useState<'study' | 'alarms' | 'habits'>(
-    params.tab === 'alarms' ? 'alarms' : params.tab === 'habits' ? 'habits' : 'study'
-  );
-  const [selectedMins, setSelectedMins] = useState(25);
-  const [localCountdown, setLocalCountdown] = useState(0);
+  const [segment, setSegment] = useState<'focus' | 'alarms' | 'habits'>('focus');
 
-  // Alarm editor modal state (single Modal renders either editor OR inline CameraView scanner!)
-  const [showAlarmModal, setShowAlarmModal] = useState(false);
+  // Focus Timer (Type or Roll Hours : Minutes : Seconds)
+  const [focusHours, setFocusHours] = useState(0);
+  const [focusMinutes, setFocusMinutes] = useState(45);
+  const [focusSeconds, setFocusSeconds] = useState(0);
+  const [strictFocus, setStrictFocus] = useState(true);
+  const [startingFocus, setStartingFocus] = useState(false);
+
+  // Collapsible Stay-Awake Ping
+  const [pingExpanded, setPingExpanded] = useState(studyPing.enabled);
+  const [pingCodeInput, setPingCodeInput] = useState('');
+
+  // Alarm Editor Modal (single modal with inline QR scanner)
+  const [alarmModalOpen, setAlarmModalOpen] = useState(false);
+  const [editingAlarmId, setEditingAlarmId] = useState<string | null>(null);
+  const [alarmLabel, setAlarmLabel] = useState('Morning Wake-Up');
   const [alarmHour, setAlarmHour] = useState(6);
   const [alarmMinute, setAlarmMinute] = useState(30);
   const [alarmDays, setAlarmDays] = useState<number[]>([2, 3, 4, 5, 6]);
-  const [alarmLabel, setAlarmLabel] = useState('Morning Study Alarm');
-  const [missionType, setMissionType] = useState<AlarmMissionType>('math');
-  const [mathDifficulty, setMathDifficulty] = useState<MathDifficulty>('medium');
-  const [mathCount, setMathCount] = useState(3);
-  const [typingPhrase, setTypingPhrase] = useState('I am awake and ready to study today');
-  const [qrTargetValue, setQrTargetValue] = useState('');
-  const [qrTargetLabel, setQrTargetLabel] = useState('');
-  const [showQrRegisterScanner, setShowQrRegisterScanner] = useState(false);
-  const [cameraPermission, requestCameraPermission] = useCameraPermissions();
+  const [alarmMission, setAlarmMission] = useState<'math' | 'typing' | 'qr'>('math');
+  const [alarmDifficulty, setAlarmDifficulty] = useState<AlarmDifficulty>('medium');
+  const [alarmMissionCount, setAlarmMissionCount] = useState(3);
+  const [alarmTypingPhrase, setAlarmTypingPhrase] = useState('I am awake and ready to study');
+  const [alarmQrValue, setAlarmQrValue] = useState('');
+  const [alarmQrLabel, setAlarmQrLabel] = useState('Desk or bathroom QR code');
+  const [alarmEscalate, setAlarmEscalate] = useState(true);
+  const [inlineQrMode, setInlineQrMode] = useState(false);
   const qrRegisterLockRef = useRef(false);
+  const [cameraPermission, requestCameraPermission] = useCameraPermissions();
 
-  // Add Habit & Exam state
-  const [newHabitName, setNewHabitName] = useState('');
-  const [newExamTitle, setNewExamTitle] = useState('');
-  const [newExamDaysFromNow, setNewExamDaysFromNow] = useState('14');
+  // Habits & Exams
+  const [habitInput, setHabitInput] = useState('');
+  const [examTitle, setExamTitle] = useState('');
+  const [examDate, setExamDate] = useState('');
 
-  const activeFocus = snapshot.activeFocusSession;
-  const isStrictPingLocked = Boolean(activeFocus?.strict && studyPingIntervalMin > 0);
+  const activeSession = snapshot.activeFocusSession;
+  const todayKey = snapshot.logicalDayKey || new Date().toISOString().slice(0, 10);
+  const studyPingLocked = Boolean(activeSession?.strict && studyPing.enabled);
 
-  useEffect(() => {
-    if (params.tab === 'alarms') setSubTab('alarms');
-  }, [params.tab]);
-
-  useEffect(() => {
-    if (!activeFocus) {
-      setLocalCountdown(0);
-      return;
-    }
-    setLocalCountdown(activeFocus.remainingSeconds);
-    const id = setInterval(() => {
-      setLocalCountdown((prev) => {
-        if (prev <= 1) {
-          hydrateFromNative();
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => clearInterval(id);
-  }, [activeFocus?.sessionId, activeFocus?.remainingSeconds]);
+  const sessionProgress = useMemo(() => {
+    if (!activeSession || activeSession.targetDurationSeconds <= 0) return 0;
+    return Math.max(
+      0,
+      Math.min(
+        1,
+        (activeSession.targetDurationSeconds - activeSession.remainingSeconds) /
+          activeSession.targetDurationSeconds
+      )
+    );
+  }, [activeSession]);
 
   const handleStartFocus = async () => {
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
-    await configureStudyPing(studyPingIntervalMin);
-    await startNativeFocusSession(selectedMins, strictFocusDefault);
-    await hydrateFromNative();
-  };
-
-  const handleEndFocusEarly = async () => {
-    const res = await endNativeFocusSessionEarly();
-    if (!res.success) {
-      Alert.alert('Strict Focus Active', res.message);
+    const totalSec = focusHours * 3600 + focusMinutes * 60 + focusSeconds;
+    if (totalSec < 30) {
+      Alert.alert('Duration too short', 'Set at least 30 seconds for a Focus Session.');
       return;
     }
-    await hydrateFromNative();
+    setStartingFocus(true);
+    try {
+      await startFocusSessionSeconds(totalSec, strictFocus);
+      await hydrateFromNative();
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    } finally {
+      setStartingFocus(false);
+    }
   };
 
-  const handleSelectPingInterval = async (minutes: number) => {
-    const ok = await configureStudyPing(minutes);
-    if (!ok) {
-      Alert.alert(
-        'Strict Check-In Locked',
-        'You cannot turn off or lengthen Study Presence Check-In during an active Strict Focus Session.'
-      );
+  const handleEndFocus = async () => {
+    const res = await endFocusSessionEarly();
+    if (!res.success) {
+      Alert.alert('Strict Focus Active', res.message);
+    } else {
+      await hydrateFromNative();
+    }
+  };
+
+  const handleUpdatePing = async (enabled: boolean, intervalMins: number) => {
+    const res = await configureStudyPing(enabled, Math.max(5, Math.min(120, intervalMins)));
+    if (!res.success) {
+      Alert.alert('Study Check-In Locked', res.message);
       return;
     }
     Haptics.selectionAsync().catch(() => {});
-    setStudyPingIntervalMin(minutes);
+    await refreshAlarmsAndStudentState();
   };
 
-  const handleTestPing = async () => {
-    const code = await triggerTestStudyPing();
-    if (!code) {
-      Alert.alert('Check-In Active', 'An alarm or check-in is already active.');
+  const handleVerifyPing = async () => {
+    const res = await respondToStudyPing(pingCodeInput);
+    if (!res.success) {
+      Alert.alert('Code did not match', res.message);
       return;
     }
+    setPingCodeInput('');
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     await hydrateFromNative();
-    router.replace('/alarm-ring');
   };
 
-  const handleSaveNewAlarm = async () => {
-    if (missionType === 'qr' && !qrTargetValue.trim()) {
-      Alert.alert(
-        'Scan a QR or Barcode first',
-        'Tap "Scan QR / Barcode Now" to register a physical item (like a textbook barcode or bathroom QR code).'
-      );
+  const openNewAlarm = () => {
+    setEditingAlarmId(null);
+    setAlarmLabel('Morning Wake-Up');
+    setAlarmHour(6);
+    setAlarmMinute(30);
+    setAlarmDays([2, 3, 4, 5, 6]);
+    setAlarmMission('math');
+    setAlarmDifficulty('medium');
+    setAlarmMissionCount(3);
+    setAlarmTypingPhrase('I am awake and ready to study');
+    setAlarmQrValue('');
+    setAlarmQrLabel('Desk or bathroom QR code');
+    setAlarmEscalate(true);
+    setInlineQrMode(false);
+    qrRegisterLockRef.current = false;
+    setAlarmModalOpen(true);
+  };
+
+  const openEditAlarm = (alarm: WakeAlarm) => {
+    setEditingAlarmId(alarm.id);
+    setAlarmLabel(alarm.label);
+    setAlarmHour(alarm.hour);
+    setAlarmMinute(alarm.minute);
+    setAlarmDays(alarm.daysOfWeek);
+    setAlarmMission(alarm.missionType);
+    setAlarmDifficulty(alarm.mathDifficulty);
+    setAlarmMissionCount(alarm.mathCount);
+    setAlarmTypingPhrase(alarm.typingPhrase || 'I am awake and ready to study');
+    setAlarmQrValue(alarm.qrTargetValue);
+    setAlarmQrLabel(alarm.qrTargetLabel || 'Saved QR / Barcode');
+    setAlarmEscalate(alarm.escalatingVolume);
+    setInlineQrMode(false);
+    qrRegisterLockRef.current = false;
+    setAlarmModalOpen(true);
+  };
+
+  const handleSaveAlarm = async () => {
+    if (alarmMission === 'qr' && !alarmQrValue.trim()) {
+      Alert.alert('Register a QR or Barcode', 'Tap "Scan" to register the item you will scan to wake up.');
       return;
     }
-    const alarm: StudentAlarm = {
-      id: `alarm-${Date.now()}`,
+    const payload: WakeAlarm = {
+      id: editingAlarmId || `alarm-${Date.now()}`,
+      label: alarmLabel.trim() || 'Wake-Up Alarm',
       hour: alarmHour,
       minute: alarmMinute,
       daysOfWeek: alarmDays,
-      label: alarmLabel.trim() || 'Morning Study Alarm',
       enabled: true,
-      missionType,
-      mathDifficulty,
-      mathCount,
-      typingPhrase: typingPhrase.trim() || 'I am awake and ready to study today',
-      qrTargetValue: qrTargetValue.trim(),
-      qrTargetLabel: qrTargetLabel.trim() || 'Registered item',
-      escalatingVolume: true,
+      missionType: alarmMission,
+      mathDifficulty: alarmDifficulty,
+      mathCount: alarmMissionCount,
+      typingPhrase: alarmTypingPhrase.trim() || 'I am awake and ready to study',
+      qrTargetValue: alarmQrValue.trim(),
+      qrTargetLabel: alarmQrLabel.trim() || 'Registered QR / Barcode',
+      escalatingVolume: alarmEscalate,
       startVolumePercent: 45,
     };
-    const ok = await saveStudentAlarm(alarm);
-    if (!ok) {
-      Alert.alert('Cannot Save', 'Unable to modify an alarm that is currently ringing.');
+    const res = await saveStudentAlarm(payload);
+    if (!res.success) {
+      Alert.alert('Could not save alarm', res.message);
       return;
     }
-    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-    setShowQrRegisterScanner(false);
-    setShowAlarmModal(false);
-    await refreshAlarmsAndRoutines();
+    setAlarmModalOpen(false);
+    await refreshAlarmsAndStudentState();
   };
 
-  const handleToggleAlarm = async (alarm: StudentAlarm, enabled: boolean) => {
-    const ok = await saveStudentAlarm({ ...alarm, enabled });
-    if (!ok) {
-      Alert.alert('Alarm Ringing', 'Complete the wake-up mission before changing this alarm.');
-      return;
-    }
-    await refreshAlarmsAndRoutines();
-  };
-
-  const handleDeleteAlarm = (alarm: StudentAlarm) => {
-    Alert.alert(
-      'Delete Wake-Up Alarm?',
-      `Remove "${alarm.label}" (${formatAlarmTime(alarm.hour, alarm.minute)})?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: async () => {
-            const ok = await deleteStudentAlarm(alarm.id);
-            if (!ok) {
-              Alert.alert('Alarm Ringing', 'You cannot delete an alarm while it is ringing.');
-              return;
-            }
-            await refreshAlarmsAndRoutines();
-          },
-        },
-      ]
-    );
-  };
-
-  const handleTestAlarm = async (alarmId: string) => {
-    const ok = await triggerTestAlarmNow(alarmId);
-    if (!ok) {
-      Alert.alert('Alarm Active', 'Another alarm is already ringing.');
-      return;
-    }
-    await hydrateFromNative();
-    router.replace('/alarm-ring');
-  };
-
-  const handleOpenQrRegister = async () => {
+  const openQrScannerInline = async () => {
     if (!cameraPermission?.granted) {
-      const res = await requestCameraPermission();
-      if (!res.granted) {
-        Alert.alert('Camera needed', 'Allow camera access to scan a QR code or barcode.');
+      const granted = await requestCameraPermission();
+      if (!granted.granted) {
+        Alert.alert('Camera Needed', 'Allow camera access to scan a QR code or product barcode.');
         return;
       }
     }
     qrRegisterLockRef.current = false;
-    setShowQrRegisterScanner(true);
-  };
-
-  const dayKey = snapshot.logicalDayKey || new Date().toISOString().slice(0, 10);
-
-  const sortedExams = useMemo(
-    () =>
-      examGoals
-        .map((e) => ({ ...e, daysLeft: getDaysUntilDate(e.targetDate) }))
-        .sort((a, b) => a.daysLeft - b.daysLeft),
-    [examGoals]
-  );
-
-  const handleAddExam = () => {
-    const title = newExamTitle.trim();
-    const days = Math.max(0, parseInt(newExamDaysFromNow, 10) || 7);
-    if (!title) return;
-    const d = new Date(Date.now() + days * 86_400_000);
-    const ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
-      d.getDate()
-    ).padStart(2, '0')}`;
-    addExamGoal(title, ymd, 60);
-    setNewExamTitle('');
-    setNewExamDaysFromNow('14');
-    Haptics.selectionAsync().catch(() => {});
+    setInlineQrMode(true);
   };
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.background }]}>
       <Header
-        title="Focus & Alarms"
-        subtitle="Study check-ins, wake-up missions & habits"
+        title="Focus"
+        subtitle={
+          activeSession
+            ? `Session running · ${formatCountdownClock(activeSession.remainingSeconds)}`
+            : 'Study sessions, wake-up missions & habits'
+        }
+        menuItems={[
+          {
+            id: 'new-alarm',
+            label: 'New Wake-Up Alarm',
+            subtitle: 'Math, typing, or QR scanner mission',
+            onPress: () => {
+              setSegment('alarms');
+              openNewAlarm();
+            },
+          },
+          {
+            id: 'toggle-ping',
+            label: 'Study Check-In Settings',
+            subtitle: studyPing.enabled ? `Every ${studyPing.intervalMinutes} min` : 'Currently off',
+            onPress: () => {
+              setSegment('focus');
+              setPingExpanded(true);
+            },
+          },
+        ]}
       />
 
-      {/* Clean Segmented Sub-Switcher */}
+      {/* Clean Material 3 Segmented Tab Pill */}
       <View style={styles.segmentWrap}>
-        <View style={[styles.segmentBar, { backgroundColor: colors.surfaceAlt, borderColor: colors.border }]}>
+        <View style={[styles.segmentBar, { backgroundColor: colors.surface }]}>
           {[
-            { id: 'study', label: 'Study Timer' },
-            { id: 'alarms', label: 'Wake Alarms' },
-            { id: 'habits', label: 'Habits & Exams' },
-          ].map((t) => {
-            const active = subTab === t.id;
+            { id: 'focus' as const, label: 'Study Timer' },
+            { id: 'alarms' as const, label: `Alarms (${alarms.length})` },
+            { id: 'habits' as const, label: 'Habits & Exams' },
+          ].map((s) => {
+            const active = segment === s.id;
             return (
               <TouchableOpacity
-                key={t.id}
+                key={s.id}
                 onPress={() => {
                   Haptics.selectionAsync().catch(() => {});
-                  setSubTab(t.id as 'study' | 'alarms' | 'habits');
+                  setSegment(s.id);
                 }}
                 style={[
                   styles.segmentBtn,
-                  active && { backgroundColor: colors.surface },
+                  active && { backgroundColor: colors.primary },
                 ]}
               >
                 <Text
                   style={[
                     styles.segmentText,
-                    {
-                      color: active ? colors.textPrimary : colors.textSecondary,
-                      fontWeight: active ? '600' : '400',
-                    },
+                    { color: active ? colors.onPrimary : colors.textSecondary },
                   ]}
                 >
-                  {t.label}
+                  {s.label}
                 </Text>
               </TouchableOpacity>
             );
@@ -336,629 +323,771 @@ export default function FocusScreen() {
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
       >
-        {/* ─── SUB-TAB 1: STUDY TIMER + STAY-AWAKE CAPTCHA PING ─── */}
-        {subTab === 'study' && (
+        {/* Active Stay-Awake Check-In Challenge (visible across all segments!) */}
+        {studyPing.challengePending && (
+          <Card variant="danger" padding="md" style={styles.gap}>
+            <Text style={[styles.cardTitle, { color: colors.dangerText }]}>
+              Stay-Awake Check-In Required
+            </Text>
+            <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 3 }]}>
+              Type this code before the 60s timer ends or the study reminder alarm will ring:
+            </Text>
+            <Text
+              style={[
+                styles.pingCode,
+                { color: colors.textPrimary, fontFamily: theme.typography.mono.fontFamily },
+              ]}
+            >
+              {studyPing.activeChallengeCode}
+            </Text>
+            <View style={styles.inputRow}>
+              <TextInput
+                value={pingCodeInput}
+                onChangeText={(t) => setPingCodeInput(t.toUpperCase())}
+                placeholder="Enter code"
+                placeholderTextColor={colors.textMuted}
+                autoCapitalize="characters"
+                style={[
+                  styles.input,
+                  { backgroundColor: colors.background, color: colors.textPrimary },
+                ]}
+              />
+              <Button title="Confirm" size="sm" onPress={handleVerifyPing} />
+            </View>
+          </Card>
+        )}
+
+        {/* SEGMENT 1: FOCUS TIMER & STAY-AWAKE PING */}
+        {segment === 'focus' && (
           <>
-            <Card padding="lg" style={styles.gap}>
-              <View style={styles.rowBetween}>
+            {activeSession ? (
+              <Card variant="accent" padding="lg" style={styles.gap}>
+                <View style={styles.rowBetween}>
+                  <Text style={[styles.cardTitle, { color: colors.primaryText }]}>
+                    {activeSession.strict ? 'Strict Focus Session' : 'Focus Session'}
+                  </Text>
+                  <ClockIcon size={18} color={colors.primaryText} />
+                </View>
                 <Text
                   style={[
-                    styles.caption,
-                    { color: colors.textSecondary, fontFamily: theme.typography.bodyMedium.fontFamily },
+                    styles.bigClock,
+                    { color: colors.textPrimary, fontFamily: theme.typography.mono.fontFamily },
                   ]}
                 >
-                  {activeFocus ? 'SESSION IN PROGRESS' : 'READY FOR DEEP STUDY'}
+                  {formatCountdownClock(activeSession.remainingSeconds)}
                 </Text>
-                {activeFocus?.strict && (
-                  <View style={[styles.pillBadge, { backgroundColor: colors.dangerSoft }]}>
-                    <Text style={[styles.pillBadgeText, { color: colors.dangerText }]}>Strict Lock</Text>
-                  </View>
-                )}
-              </View>
-
-              <Text
-                style={[
-                  styles.bigTimer,
-                  {
-                    color: colors.textPrimary,
-                    fontFamily: theme.typography.mono.fontFamily,
-                  },
-                ]}
-              >
-                {formatClockTimer(activeFocus ? localCountdown : selectedMins * 60)}
-              </Text>
-
-              <Text style={[styles.bodySmall, { color: colors.textSecondary, marginBottom: 16 }]}>
-                Your remaining daily app minutes (like Instagram’s 30m) are paused — not used — while a Focus Session runs.
-              </Text>
-
-              {!activeFocus ? (
-                <>
-                  <View style={[styles.pillsRow, { marginBottom: 16 }]}>
-                    {STUDY_PRESETS.map((m) => {
-                      const sel = selectedMins === m;
-                      return (
-                        <TouchableOpacity
-                          key={m}
-                          onPress={() => setSelectedMins(m)}
-                          style={[
-                            styles.chip,
-                            {
-                              flex: 1,
-                              backgroundColor: sel ? colors.primary : colors.surfaceAlt,
-                            },
-                          ]}
-                        >
-                          <Text style={{ color: sel ? colors.primaryOnFill : colors.textPrimary, fontSize: 13, fontWeight: '600' }}>
-                            {m}m
-                          </Text>
-                        </TouchableOpacity>
-                      );
-                    })}
-                  </View>
-
-                  <View style={[styles.rowBetween, { marginBottom: 16 }]}>
-                    <View style={styles.flex1}>
-                      <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
-                        Strict Focus Lock
-                      </Text>
-                      <Text style={[styles.caption, { color: colors.textSecondary }]}>
-                        Cannot cancel early; survives phone restarts
-                      </Text>
-                    </View>
-                    <Switch
-                      value={strictFocusDefault}
-                      onValueChange={setStrictFocusDefault}
-                      trackColor={{ false: colors.border, true: colors.primary }}
-                      thumbColor="#FFFFFF"
-                    />
-                  </View>
-
+                <ProgressBar progress={sessionProgress} height={9} color={colors.primary} />
+                <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 10 }]}>
+                  Selected distractions stay paused until this timer finishes.
+                </Text>
+                {!activeSession.strict && (
                   <Button
-                    title={`Start ${selectedMins}-Min Study Session`}
-                    onPress={handleStartFocus}
-                    variant="primary"
-                    size="lg"
+                    title="End Session Early"
+                    variant="outline"
+                    onPress={handleEndFocus}
                     fullWidth
-                    icon={<ClockIcon size={18} color={colors.primaryOnFill} />}
+                    style={{ marginTop: 14 }}
                   />
-                </>
-              ) : (
-                <View style={{ gap: 10 }}>
-                  {!activeFocus.strict && (
-                    <Button
-                      title="End Early (Forfeits Session XP)"
-                      onPress={handleEndFocusEarly}
-                      variant="outline"
-                      fullWidth
-                    />
-                  )}
-                  <Text style={[styles.caption, { color: colors.primaryText }]}>
-                    Completing 10+ minutes earns +25 XP + 1 XP per minute (and unlocks Morning Routine Lock).
-                  </Text>
-                </View>
-              )}
-            </Card>
+                )}
+              </Card>
+            ) : (
+              <Card padding="lg" style={styles.gap}>
+                <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
+                  Set Focus Duration
+                </Text>
+                <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 3, marginBottom: 14 }]}>
+                  Tap any number to type exact hours, minutes, or seconds—or use presets below.
+                </Text>
 
-            {/* Stay-Awake Study Presence Check-In ("Captcha Ping") */}
-            <Card header="Study Presence Check-In" padding="md" style={styles.gap}>
-              <Text style={[styles.bodySmall, { color: colors.textSecondary, marginBottom: 12 }]}>
-                Periodically pings you during Study Mode with a 5-character code to confirm you’re awake and studying. If you don’t enter it within 60 seconds, an escalating alarm reminds you to get back to work.
-              </Text>
-
-              <View style={[styles.pillsRow, { marginBottom: 14 }]}>
-                {PING_INTERVALS.map((p) => {
-                  const sel = studyPingIntervalMin === p.min;
-                  const disabledByStrict =
-                    isStrictPingLocked && (p.min === 0 || p.min > studyPingIntervalMin);
-                  return (
+                {/* Pomodoro / Study quick presets */}
+                <View style={[styles.chipsRow, { marginBottom: 14 }]}>
+                  {[
+                    { label: '25m Pomodoro', h: 0, m: 25, s: 0 },
+                    { label: '45m Study', h: 0, m: 45, s: 0 },
+                    { label: '1h Deep', h: 1, m: 0, s: 0 },
+                    { label: '90m Exam', h: 1, m: 30, s: 0 },
+                  ].map((p) => (
                     <TouchableOpacity
-                      key={p.min}
-                      disabled={disabledByStrict}
-                      onPress={() => handleSelectPingInterval(p.min)}
+                      key={p.label}
+                      onPress={() => {
+                        Haptics.selectionAsync().catch(() => {});
+                        setFocusHours(p.h);
+                        setFocusMinutes(p.m);
+                        setFocusSeconds(p.s);
+                      }}
                       style={[
                         styles.chip,
                         {
-                          flex: 1,
-                          backgroundColor: sel ? colors.primary : colors.surfaceAlt,
-                          opacity: disabledByStrict ? 0.35 : 1,
+                          backgroundColor:
+                            focusHours === p.h && focusMinutes === p.m && focusSeconds === p.s
+                              ? colors.primary
+                              : colors.surfaceAlt,
                         },
                       ]}
                     >
-                      <Text style={{ color: sel ? colors.primaryOnFill : colors.textPrimary, fontSize: 12, fontWeight: '600' }}>
+                      <Text
+                        style={[
+                          styles.chipText,
+                          {
+                            color:
+                              focusHours === p.h && focusMinutes === p.m && focusSeconds === p.s
+                                ? colors.onPrimary
+                                : colors.textPrimary,
+                          },
+                        ]}
+                      >
                         {p.label}
                       </Text>
                     </TouchableOpacity>
-                  );
-                })}
-              </View>
-
-              <Button
-                title="Test Check-In Ping Now"
-                onPress={handleTestPing}
-                variant="secondary"
-                size="sm"
-                style={{ alignSelf: 'flex-start' }}
-              />
-            </Card>
-          </>
-        )}
-
-        {/* ─── SUB-TAB 2: UNSTOPPABLE STUDENT WAKE-UP ALARMS ─── */}
-        {subTab === 'alarms' && (
-          <>
-            <Card variant="soft" padding="md" style={styles.gap}>
-              <View style={styles.rowBetween}>
-                <View style={styles.flex1}>
-                  <Text
-                    style={[
-                      styles.cardTitle,
-                      { color: colors.textPrimary, fontFamily: theme.typography.heading.fontFamily },
-                    ]}
-                  >
-                    Unstoppable Wake-Up Alarms
-                  </Text>
-                  <Text style={[styles.bodySmall, { color: colors.textSecondary, marginTop: 4 }]}>
-                    Volume ramps up every 8 seconds, overrides Volume Down, blocks the power menu, and resumes ringing automatically even if the phone restarts — until you complete your wake-up mission.
-                  </Text>
+                  ))}
                 </View>
-              </View>
-              <Button
-                title="New Wake-Up Alarm"
-                onPress={() => {
-                  setShowQrRegisterScanner(false);
-                  setShowAlarmModal(true);
-                }}
-                variant="primary"
-                size="sm"
-                icon={<PlusIcon size={16} color={colors.primaryOnFill} />}
-                style={{ alignSelf: 'flex-start', marginTop: 12 }}
-              />
-            </Card>
 
-            {alarms.length === 0 ? (
-              <Card padding="md" style={styles.gap}>
-                <Text style={[styles.bodySmall, { color: colors.textSecondary }]}>
-                  No wake-up alarms yet. Create one with a Math, Type-to-Wake, or Bathroom/Desk QR & Barcode scan mission.
-                </Text>
+                <TimeDurationPicker
+                  fields={[
+                    { key: 'hours', label: 'Hours', value: focusHours, min: 0, max: 12 },
+                    { key: 'minutes', label: 'Minutes', value: focusMinutes, min: 0, max: 59 },
+                    { key: 'seconds', label: 'Seconds', value: focusSeconds, min: 0, max: 59, step: 10 },
+                  ]}
+                  onChange={(k, v) => {
+                    if (k === 'hours') setFocusHours(v);
+                    if (k === 'minutes') setFocusMinutes(v);
+                    if (k === 'seconds') setFocusSeconds(v);
+                  }}
+                />
+
+                <View style={[styles.rowBetween, { marginTop: 16, marginBottom: 16 }]}>
+                  <View style={{ flex: 1, marginRight: 10 }}>
+                    <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
+                      Strict Mode (No Cancel)
+                    </Text>
+                    <Text style={[styles.caption, { color: colors.textSecondary }]}>
+                      Cannot end early once started. Earns Focus XP when completed.
+                    </Text>
+                  </View>
+                  <Switch
+                    value={strictFocus}
+                    onValueChange={setStrictFocus}
+                    trackColor={{ false: colors.borderStrong, true: colors.primary }}
+                    thumbColor="#FFFFFF"
+                  />
+                </View>
+
+                <Button
+                  title="Start Focus Session"
+                  loading={startingFocus}
+                  onPress={handleStartFocus}
+                  fullWidth
+                  size="lg"
+                />
               </Card>
-            ) : (
-              alarms.map((alarm) => {
-                const missionLabel =
-                  alarm.missionType === 'qr'
-                    ? `QR / Barcode: ${alarm.qrTargetLabel || 'Registered item'}`
-                    : alarm.missionType === 'typing'
-                      ? 'Type-to-Wake sentence'
-                      : `Math (${alarm.mathCount} ${alarm.mathDifficulty})`;
-                return (
-                  <Card key={alarm.id} padding="md" style={styles.gap}>
-                    <View style={styles.rowBetween}>
-                      <View style={styles.flex1}>
-                        <Text
-                          style={[
-                            styles.alarmTimeText,
-                            { color: colors.textPrimary, fontFamily: theme.typography.mono.fontFamily },
-                          ]}
-                        >
-                          {formatAlarmTime(alarm.hour, alarm.minute)}
-                        </Text>
-                        <Text style={[styles.bodyMedium, { color: colors.textPrimary, marginTop: 2 }]}>
-                          {alarm.label}
-                        </Text>
-                        <Text style={[styles.caption, { color: colors.ochreText, marginTop: 2 }]}>
-                          {missionLabel} · Escalating volume
-                        </Text>
-                      </View>
-                      <Switch
-                        value={alarm.enabled}
-                        onValueChange={(v) => handleToggleAlarm(alarm, v)}
-                        trackColor={{ false: colors.border, true: colors.primary }}
-                        thumbColor="#FFFFFF"
-                      />
-                    </View>
-                    <View style={[styles.rowBetween, { marginTop: 12, paddingTop: 10, borderTopWidth: 1, borderTopColor: colors.border }]}>
-                      <Button
-                        title="Test Mission"
-                        onPress={() => handleTestAlarm(alarm.id)}
-                        variant="secondary"
-                        size="sm"
-                      />
-                      <Button
-                        title="Delete"
-                        onPress={() => handleDeleteAlarm(alarm)}
-                        variant="ghost"
-                        size="sm"
-                      />
-                    </View>
-                  </Card>
-                );
-              })
+            )}
+
+            {/* Collapsible Stay-Awake Study Check-In */}
+            <TouchableOpacity
+              onPress={() => setPingExpanded((v) => !v)}
+              activeOpacity={0.75}
+              style={[styles.accordionHeader, { backgroundColor: colors.surface }]}
+            >
+              <BellIcon size={18} color={colors.primaryText} />
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
+                  Study Stay-Awake Check-In
+                </Text>
+                <Text style={[styles.microSub, { color: colors.textMuted }]}>
+                  {studyPing.enabled
+                    ? `Active · Pings every ${studyPing.intervalMinutes} min during Study Mode`
+                    : 'Off · Tap to enable periodic stay-awake check-ins'}
+                </Text>
+              </View>
+              <View style={{ transform: [{ rotate: pingExpanded ? '180deg' : '0deg' }] }}>
+                <ChevronDownIcon size={18} color={colors.textMuted} />
+              </View>
+            </TouchableOpacity>
+
+            {pingExpanded && (
+              <Card padding="md" style={styles.accordionBody}>
+                <View style={[styles.rowBetween, { marginBottom: 12 }]}>
+                  <View style={{ flex: 1, marginRight: 10 }}>
+                    <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
+                      Enable periodic check-in ping
+                    </Text>
+                    <Text style={[styles.caption, { color: colors.textSecondary }]}>
+                      Prompts a 5-character code while studying. Ignore for 60s and an escalating alarm rings.
+                    </Text>
+                  </View>
+                  <Switch
+                    value={studyPing.enabled}
+                    disabled={studyPingLocked}
+                    onValueChange={(v) => handleUpdatePing(v, studyPing.intervalMinutes)}
+                    trackColor={{ false: colors.borderStrong, true: colors.primary }}
+                    thumbColor="#FFFFFF"
+                  />
+                </View>
+
+                <TimeDurationPicker
+                  compact
+                  disabled={studyPingLocked}
+                  fields={[
+                    {
+                      key: 'minutes',
+                      label: 'Ping every (min)',
+                      value: studyPing.intervalMinutes,
+                      min: 5,
+                      max: 90,
+                      step: 5,
+                    },
+                  ]}
+                  onChange={(_, v) => handleUpdatePing(studyPing.enabled, v)}
+                />
+              </Card>
             )}
           </>
         )}
 
-        {/* ─── SUB-TAB 3: DAILY HABITS & EXAM COUNTDOWNS ─── */}
-        {subTab === 'habits' && (
+        {/* SEGMENT 2: UNSTOPPABLE WAKE-UP ALARMS */}
+        {segment === 'alarms' && (
           <>
-            <Card header="Daily Off-Screen Habits (+30 XP)" padding="md" style={styles.gap}>
+            {!canScheduleExactAlarms && (
+              <Card variant="danger" padding="md" style={styles.gap}>
+                <View style={styles.rowBetween}>
+                  <View style={{ flex: 1, marginRight: 10 }}>
+                    <Text style={[styles.cardTitle, { color: colors.dangerText }]}>
+                      Exact Alarms Permission Needed
+                    </Text>
+                    <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 2 }]}>
+                      Allow Alarms & Reminders so wake-up alarms ring right on time.
+                    </Text>
+                  </View>
+                  <Button title="Allow" size="sm" onPress={() => openExactAlarmSettings()} />
+                </View>
+              </Card>
+            )}
+
+            <View style={styles.sectionHeader}>
+              <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
+                Wake-Up Mission Alarms
+              </Text>
+              <TouchableOpacity
+                onPress={openNewAlarm}
+                style={[styles.addBtn, { backgroundColor: colors.primarySoft }]}
+              >
+                <PlusIcon size={14} color={colors.primaryText} />
+                <Text style={[styles.addBtnText, { color: colors.primaryText }]}>New Alarm</Text>
+              </TouchableOpacity>
+            </View>
+
+            {alarms.length === 0 ? (
+              <Card padding="lg" style={styles.gap}>
+                <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
+                  No unstoppable alarms yet
+                </Text>
+                <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 4 }]}>
+                  Requires Math, Typing, or scanning a QR code to turn off—with escalating volume and reboot survival.
+                </Text>
+                <Button
+                  title="Create Wake-Up Alarm"
+                  onPress={openNewAlarm}
+                  fullWidth
+                  style={{ marginTop: 14 }}
+                />
+              </Card>
+            ) : (
+              alarms.map((alarm) => (
+                <Card key={alarm.id} padding="md" style={styles.gap}>
+                  <View style={styles.rowBetween}>
+                    <TouchableOpacity onPress={() => openEditAlarm(alarm)} style={{ flex: 1 }}>
+                      <Text
+                        style={[
+                          styles.alarmTime,
+                          { color: colors.textPrimary, fontFamily: theme.typography.mono.fontFamily },
+                        ]}
+                      >
+                        {formatTime12h(alarm.hour, alarm.minute)}
+                      </Text>
+                      <Text style={[styles.bodyMedium, { color: colors.textSecondary }]}>
+                        {alarm.label}
+                      </Text>
+                      <Text style={[styles.microSub, { color: colors.textMuted }]}>
+                        Mission: {alarm.missionType.toUpperCase()} ·{' '}
+                        {alarm.escalatingVolume ? 'Escalating vol' : 'Steady vol'} · Anti power-off
+                      </Text>
+                    </TouchableOpacity>
+                    <Switch
+                      value={alarm.enabled}
+                      onValueChange={async (v) => {
+                        await saveStudentAlarm({ ...alarm, enabled: v });
+                        await refreshAlarmsAndStudentState();
+                      }}
+                      trackColor={{ false: colors.borderStrong, true: colors.primary }}
+                      thumbColor="#FFFFFF"
+                    />
+                  </View>
+
+                  <View style={[styles.rowStart, { marginTop: 12, gap: 8 }]}>
+                    <Button
+                      title="Edit"
+                      size="sm"
+                      variant="secondary"
+                      onPress={() => openEditAlarm(alarm)}
+                    />
+                    <Button
+                      title="Test Ring"
+                      size="sm"
+                      variant="outline"
+                      onPress={() => testRingStudentAlarm(alarm.id)}
+                    />
+                    <Button
+                      title="Delete"
+                      size="sm"
+                      variant="ghost"
+                      onPress={async () => {
+                        await deleteStudentAlarm(alarm.id);
+                        await refreshAlarmsAndStudentState();
+                      }}
+                    />
+                  </View>
+                </Card>
+              ))
+            )}
+          </>
+        )}
+
+        {/* SEGMENT 3: HABITS & EXAM COUNTDOWNS */}
+        {segment === 'habits' && (
+          <>
+            <Text style={[styles.sectionTitle, { color: colors.textPrimary, marginBottom: 10 }]}>
+              Daily Habits (+30 XP each)
+            </Text>
+            <Card padding="sm" style={styles.gap}>
               {habits.map((h, idx) => {
-                const done = h.completedDates.includes(dayKey);
+                const done = h.completedDates.includes(todayKey);
                 return (
-                  <View
+                  <TouchableOpacity
                     key={h.id}
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      toggleHabitToday(h.id);
+                    }}
+                    onLongPress={() =>
+                      Alert.alert('Remove Habit', `Delete "${h.name}"?`, [
+                        { text: 'Cancel', style: 'cancel' },
+                        { text: 'Delete', style: 'destructive', onPress: () => deleteHabit(h.id) },
+                      ])
+                    }
                     style={[
                       styles.habitRow,
-                      idx > 0 && { borderTopWidth: 1, borderTopColor: colors.border },
+                      idx > 0 && {
+                        borderTopWidth: StyleSheet.hairlineWidth,
+                        borderTopColor: colors.border,
+                      },
                     ]}
                   >
-                    <TouchableOpacity
-                      onPress={async () => {
-                        const xp = await toggleHabitToday(h.id);
-                        if (xp > 0) {
-                          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-                        } else {
-                          Haptics.selectionAsync().catch(() => {});
-                        }
-                      }}
-                      activeOpacity={0.75}
+                    <View
                       style={[
-                        styles.checkBox,
+                        styles.checkCircle,
                         {
-                          backgroundColor: done ? colors.primary : 'transparent',
-                          borderColor: done ? colors.primary : colors.borderStrong,
+                          backgroundColor: done ? colors.primary : colors.surfaceAlt,
                         },
                       ]}
                     >
-                      {done && <CheckIcon size={14} color={colors.primaryOnFill} />}
-                    </TouchableOpacity>
-                    <View style={styles.flex1}>
-                      <Text
-                        style={[
-                          styles.bodyMedium,
-                          {
-                            color: done ? colors.textMuted : colors.textPrimary,
-                            textDecorationLine: done ? 'line-through' : 'none',
-                          },
-                        ]}
-                      >
-                        {h.name}
-                      </Text>
-                      {h.note ? (
-                        <Text style={[styles.caption, { color: colors.textSecondary }]}>{h.note}</Text>
-                      ) : null}
+                      {done && <CheckIcon size={14} color={colors.onPrimary} />}
                     </View>
-                    <TouchableOpacity onPress={() => deleteHabit(h.id)} style={{ padding: 6 }}>
-                      <Text style={[styles.caption, { color: colors.textMuted }]}>Remove</Text>
-                    </TouchableOpacity>
-                  </View>
+                    <Text
+                      style={[
+                        styles.bodyMedium,
+                        {
+                          color: done ? colors.textMuted : colors.textPrimary,
+                          textDecorationLine: done ? 'line-through' : 'none',
+                          flex: 1,
+                        },
+                      ]}
+                    >
+                      {h.name}
+                    </Text>
+                  </TouchableOpacity>
                 );
               })}
 
-              <View style={[styles.inlineAddRow, { marginTop: 12 }]}>
+              <View style={[styles.inputRow, { paddingHorizontal: 6, paddingTop: 10 }]}>
                 <TextInput
-                  value={newHabitName}
-                  onChangeText={setNewHabitName}
+                  value={habitInput}
+                  onChangeText={setHabitInput}
                   placeholder="Add a daily habit..."
                   placeholderTextColor={colors.textMuted}
+                  onSubmitEditing={() => {
+                    addHabit(habitInput);
+                    setHabitInput('');
+                  }}
                   style={[
                     styles.input,
-                    { flex: 1, backgroundColor: colors.surfaceAlt, borderColor: colors.border, color: colors.textPrimary },
+                    { backgroundColor: colors.surfaceAlt, color: colors.textPrimary },
                   ]}
                 />
                 <Button
                   title="Add"
                   size="sm"
-                  variant="secondary"
                   onPress={() => {
-                    if (!newHabitName.trim()) return;
-                    addHabit(newHabitName, '');
-                    setNewHabitName('');
+                    addHabit(habitInput);
+                    setHabitInput('');
                   }}
                 />
               </View>
             </Card>
 
-            {/* Student Exam Countdown Tracker */}
-            <Card
-              header="Exam & Deadline Countdowns"
-              headerRight={<BookIcon size={17} color={colors.ochreText} />}
-              padding="md"
-              style={styles.gap}
-            >
-              <Text style={[styles.caption, { color: colors.textSecondary, marginBottom: 10 }]}>
-                Keep upcoming exams visible on Today so you remember what you’re working toward.
-              </Text>
-
-              {sortedExams.map((exam, idx) => (
-                <View
-                  key={exam.id}
-                  style={[
-                    styles.rowBetween,
-                    { paddingVertical: 10 },
-                    idx > 0 && { borderTopWidth: 1, borderTopColor: colors.border },
-                  ]}
-                >
-                  <View style={styles.flex1}>
-                    <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>{exam.title}</Text>
-                    <Text style={[styles.caption, { color: colors.textMuted }]}>{exam.targetDate}</Text>
-                  </View>
-                  <Text
+            <Text style={[styles.sectionTitle, { color: colors.textPrimary, marginBottom: 10 }]}>
+              Exam & Goal Countdowns
+            </Text>
+            <Card padding="md" style={styles.gap}>
+              {examCountdowns.map((ex, idx) => {
+                const days = daysUntilIsoDate(ex.dateIso);
+                return (
+                  <View
+                    key={ex.id}
                     style={[
-                      styles.monoSmall,
-                      { color: colors.ochreText, fontFamily: theme.typography.mono.fontFamily, marginRight: 10 },
+                      styles.rowBetween,
+                      { paddingVertical: 8 },
+                      idx > 0 && {
+                        borderTopWidth: StyleSheet.hairlineWidth,
+                        borderTopColor: colors.border,
+                      },
                     ]}
                   >
-                    {exam.daysLeft < 0 ? 'Done' : exam.daysLeft === 0 ? 'Today' : `${exam.daysLeft}d`}
-                  </Text>
-                  <TouchableOpacity onPress={() => deleteExamGoal(exam.id)}>
-                    <Text style={[styles.caption, { color: colors.textMuted }]}>Remove</Text>
-                  </TouchableOpacity>
-                </View>
-              ))}
+                    <View style={[styles.rowStart, { flex: 1, marginRight: 8 }]}>
+                      <BookIcon size={16} color={colors.primaryText} />
+                      <View style={{ flex: 1 }}>
+                        <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
+                          {ex.title}
+                        </Text>
+                        <Text style={[styles.microSub, { color: colors.textMuted }]}>
+                          {ex.dateIso}
+                        </Text>
+                      </View>
+                    </View>
+                    <View style={styles.rowStart}>
+                      <Text style={[styles.examBadge, { color: colors.primaryText }]}>
+                        {days <= 0 ? 'Today' : `${days}d left`}
+                      </Text>
+                      <TouchableOpacity
+                        accessibilityLabel={`Delete ${ex.title}`}
+                        onPress={() =>
+                          Alert.alert('Remove Countdown', `Delete "${ex.title}"?`, [
+                            { text: 'Cancel', style: 'cancel' },
+                            {
+                              text: 'Delete',
+                              style: 'destructive',
+                              onPress: () => deleteExamCountdown(ex.id),
+                            },
+                          ])
+                        }
+                        style={{
+                          width: 30,
+                          height: 30,
+                          borderRadius: 15,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          backgroundColor: colors.dangerSoft,
+                        }}
+                      >
+                        <TrashIcon size={14} color={colors.dangerText} />
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                );
+              })}
 
-              <View style={[styles.inlineAddRow, { marginTop: 10 }]}>
+              <View style={{ gap: 8, marginTop: examCountdowns.length > 0 ? 12 : 0 }}>
                 <TextInput
-                  value={newExamTitle}
-                  onChangeText={setNewExamTitle}
-                  placeholder="Exam name (e.g. Calculus)"
+                  value={examTitle}
+                  onChangeText={setExamTitle}
+                  placeholder="Exam or milestone (e.g. Calculus Final)"
                   placeholderTextColor={colors.textMuted}
                   style={[
                     styles.input,
-                    { flex: 2, backgroundColor: colors.surfaceAlt, borderColor: colors.border, color: colors.textPrimary },
+                    { backgroundColor: colors.surfaceAlt, color: colors.textPrimary },
                   ]}
                 />
-                <TextInput
-                  value={newExamDaysFromNow}
-                  onChangeText={setNewExamDaysFromNow}
-                  placeholder="Days"
-                  keyboardType="number-pad"
-                  placeholderTextColor={colors.textMuted}
-                  style={[
-                    styles.input,
-                    { width: 64, textAlign: 'center', backgroundColor: colors.surfaceAlt, borderColor: colors.border, color: colors.textPrimary },
-                  ]}
-                />
-                <Button title="Add" size="sm" variant="secondary" onPress={handleAddExam} />
+                <View style={styles.inputRow}>
+                  <TextInput
+                    value={examDate}
+                    onChangeText={setExamDate}
+                    placeholder="YYYY-MM-DD"
+                    placeholderTextColor={colors.textMuted}
+                    style={[
+                      styles.input,
+                      { backgroundColor: colors.surfaceAlt, color: colors.textPrimary },
+                    ]}
+                  />
+                  <Button
+                    title="Add"
+                    size="sm"
+                    onPress={() => {
+                      if (!/^\d{4}-\d{2}-\d{2}$/.test(examDate.trim())) {
+                        Alert.alert('Date format', 'Use YYYY-MM-DD (e.g. 2027-02-15).');
+                        return;
+                      }
+                      addExamCountdown(examTitle, examDate.trim());
+                      setExamTitle('');
+                      setExamDate('');
+                    }}
+                  />
+                </View>
               </View>
             </Card>
           </>
         )}
       </ScrollView>
 
-      {/* Single Modal for Wake-Up Alarm Builder OR Inline Camera QR/Barcode Scanner (M1 Fixed!) */}
+      {/* Single-Modal Wake-Up Alarm Editor (with Inline QR Scanner) */}
       <Modal
-        visible={showAlarmModal}
+        visible={alarmModalOpen}
         animationType="slide"
         onRequestClose={() => {
-          if (showQrRegisterScanner) {
-            setShowQrRegisterScanner(false);
-          } else {
-            setShowAlarmModal(false);
-          }
+          setInlineQrMode(false);
+          setAlarmModalOpen(false);
         }}
       >
-        {showQrRegisterScanner ? (
-          <View style={[styles.screen, { backgroundColor: '#181917' }]}>
-            <CameraView
-              style={StyleSheet.absoluteFillObject}
-              facing="back"
-              barcodeScannerSettings={{
-                barcodeTypes: ['qr', 'ean13', 'ean8', 'upc_a', 'upc_e', 'code128', 'code39'],
-              }}
-              onBarcodeScanned={(result) => {
-                if (qrRegisterLockRef.current || !result.data) return;
-                qrRegisterLockRef.current = true;
-                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-                setQrTargetValue(result.data);
-                if (!qrTargetLabel.trim()) {
-                  setQrTargetLabel('Registered QR / Barcode');
-                }
-                setShowQrRegisterScanner(false);
+        <View
+          style={[
+            styles.modalFull,
+            {
+              backgroundColor: colors.background,
+              paddingTop: Math.max(insets.top, 16) + 10,
+              paddingBottom: Math.max(insets.bottom, 16),
+            },
+          ]}
+        >
+          <View style={styles.modalHeader}>
+            <Text style={[styles.modalTitle, { color: colors.textPrimary }]}>
+              {inlineQrMode
+                ? 'Scan Wake-Up QR / Barcode'
+                : editingAlarmId
+                  ? 'Edit Alarm'
+                  : 'New Wake-Up Alarm'}
+            </Text>
+            <Button
+              title={inlineQrMode ? 'Back' : 'Cancel'}
+              size="sm"
+              variant="ghost"
+              onPress={() => {
+                if (inlineQrMode) setInlineQrMode(false);
+                else setAlarmModalOpen(false);
               }}
             />
-            <View style={styles.scannerOverlay}>
-              <Text style={styles.scannerTitle}>Point at any QR code or barcode</Text>
-              <View style={styles.scannerFrame} />
-              <Button
-                title="Back to Alarm Setup"
-                onPress={() => setShowQrRegisterScanner(false)}
-                variant="secondary"
-              />
-            </View>
           </View>
-        ) : (
-          <View style={[styles.screen, { backgroundColor: colors.background }]}>
-            <Header
-              title="New Wake-Up Alarm"
-              subtitle="Choose time & unstoppable dismiss mission"
-              rightAction={
-                <Button title="Cancel" onPress={() => setShowAlarmModal(false)} variant="ghost" size="sm" />
-              }
-            />
-            <ScrollView
-              contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 36 }}
-              keyboardShouldPersistTaps="handled"
-            >
-              {/* Time Steppers */}
-              <Card padding="md" style={styles.gap}>
-                <Text style={[styles.caption, { color: colors.textSecondary, marginBottom: 10 }]}>Alarm Time</Text>
-                <View style={styles.timePickerRow}>
-                  <View style={styles.timeUnit}>
-                    <Button title="+" size="sm" variant="secondary" onPress={() => setAlarmHour((h) => (h + 1) % 24)} />
-                    <Text style={[styles.bigTimer, { fontSize: 32, color: colors.textPrimary, fontFamily: theme.typography.mono.fontFamily, marginVertical: 6 }]}>
-                      {String(alarmHour).padStart(2, '0')}
-                    </Text>
-                    <Button title="−" size="sm" variant="secondary" onPress={() => setAlarmHour((h) => (h + 23) % 24)} />
-                  </View>
-                  <Text style={[styles.bigTimer, { fontSize: 32, color: colors.textPrimary }]}>:</Text>
-                  <View style={styles.timeUnit}>
-                    <Button title="+" size="sm" variant="secondary" onPress={() => setAlarmMinute((m) => (m + 5) % 60)} />
-                    <Text style={[styles.bigTimer, { fontSize: 32, color: colors.textPrimary, fontFamily: theme.typography.mono.fontFamily, marginVertical: 6 }]}>
-                      {String(alarmMinute).padStart(2, '0')}
-                    </Text>
-                    <Button title="−" size="sm" variant="secondary" onPress={() => setAlarmMinute((m) => (m + 55) % 60)} />
-                  </View>
-                  <Text style={[styles.monoSmall, { color: colors.ochreText, marginLeft: 8 }]}>
-                    {formatAlarmTime(alarmHour, alarmMinute)}
-                  </Text>
-                </View>
 
-                <TextInput
-                  value={alarmLabel}
-                  onChangeText={setAlarmLabel}
-                  placeholder="Label (e.g. 6:30 AM Revision)"
-                  placeholderTextColor={colors.textMuted}
-                  style={[styles.input, { marginTop: 14, backgroundColor: colors.surfaceAlt, borderColor: colors.border, color: colors.textPrimary }]}
+          {inlineQrMode ? (
+            <View style={{ flex: 1, gap: 12 }}>
+              <Text style={[styles.caption, { color: colors.textSecondary }]}>
+                Point at any QR code or barcode (e.g., toothpaste box, desk book, or printed QR) that you must scan to stop the alarm.
+              </Text>
+              <View style={styles.cameraFrame}>
+                <CameraView
+                  style={{ flex: 1 }}
+                  facing="back"
+                  barcodeScannerSettings={{
+                    barcodeTypes: ['qr', 'ean13', 'ean8', 'code128', 'upc_a', 'upc_e'],
+                  }}
+                  onBarcodeScanned={(scan) => {
+                    if (qrRegisterLockRef.current || !scan.data) return;
+                    qrRegisterLockRef.current = true;
+                    setAlarmQrValue(scan.data);
+                    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+                    setInlineQrMode(false);
+                  }}
                 />
+              </View>
+            </View>
+          ) : (
+            <ScrollView contentContainerStyle={{ paddingBottom: 40, gap: 14 }} showsVerticalScrollIndicator={false}>
+              <TextInput
+                value={alarmLabel}
+                onChangeText={setAlarmLabel}
+                placeholder="Alarm label"
+                placeholderTextColor={colors.textMuted}
+                style={[
+                  styles.input,
+                  { backgroundColor: colors.surface, color: colors.textPrimary },
+                ]}
+              />
 
-                <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 14, marginBottom: 8 }]}>Repeat days</Text>
-                <View style={styles.weekdaysRow}>
-                  {DAY_CHIPS.map((d) => {
-                    const on = alarmDays.includes(d.id);
-                    return (
-                      <TouchableOpacity
-                        key={d.id}
-                        onPress={() =>
-                          setAlarmDays((prev) =>
-                            prev.includes(d.id) ? prev.filter((x) => x !== d.id) : [...prev, d.id].sort()
-                          )
-                        }
-                        style={[
-                          styles.dayCircle,
-                          { backgroundColor: on ? colors.primary : colors.surfaceAlt, borderColor: on ? colors.primary : colors.border },
-                        ]}
-                      >
-                        <Text style={{ color: on ? colors.primaryOnFill : colors.textSecondary, fontSize: 12, fontWeight: '600' }}>
-                          {d.short}
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
-                </View>
-              </Card>
+              {/* Type or Roll Hour & Minute (24h) */}
+              <TimeDurationPicker
+                fields={[
+                  { key: 'hours', label: 'Hour (0–23)', value: alarmHour, min: 0, max: 23 },
+                  { key: 'minutes', label: 'Minute (0–59)', value: alarmMinute, min: 0, max: 59 },
+                ]}
+                onChange={(k, v) => {
+                  if (k === 'hours') setAlarmHour(v);
+                  if (k === 'minutes') setAlarmMinute(v);
+                }}
+              />
+              <Text style={[styles.caption, { color: colors.primaryText, textAlign: 'center' }]}>
+                Rings at {formatTime12h(alarmHour, alarmMinute)}
+              </Text>
 
-              {/* Dismiss Mission Selector */}
-              <Card header="Dismiss Mission" padding="md" style={styles.gap}>
-                <View style={[styles.pillsRow, { marginBottom: 14 }]}>
-                  {[
-                    { id: 'math', label: 'Math' },
-                    { id: 'typing', label: 'Type Sentence' },
-                    { id: 'qr', label: 'Scan QR / Barcode' },
-                  ].map((m) => {
-                    const sel = missionType === m.id;
-                    return (
+              {/* Repeat Days */}
+              <View style={styles.weekdaysRow}>
+                {WEEKDAYS.map((w) => {
+                  const on = alarmDays.includes(w.id);
+                  return (
+                    <TouchableOpacity
+                      key={w.id}
+                      onPress={() =>
+                        setAlarmDays((prev) =>
+                          prev.includes(w.id)
+                            ? prev.filter((d) => d !== w.id)
+                            : [...prev, w.id].sort()
+                        )
+                      }
+                      style={[
+                        styles.dayCircle,
+                        { backgroundColor: on ? colors.primary : colors.surface },
+                      ]}
+                    >
+                      <Text style={{ color: on ? colors.onPrimary : colors.textSecondary, fontWeight: '600' }}>
+                        {w.short}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              {/* Mission Type */}
+              <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
+                Wake-Up Mission to Dismiss
+              </Text>
+              <View style={styles.chipsRow}>
+                {(
+                  [
+                    { id: 'math', label: 'Math Problems' },
+                    { id: 'typing', label: 'Type Phrase' },
+                    { id: 'qr', label: 'QR / Barcode' },
+                  ] as const
+                ).map((m) => (
+                  <TouchableOpacity
+                    key={m.id}
+                    onPress={() => setAlarmMission(m.id)}
+                    style={[
+                      styles.chip,
+                      { backgroundColor: alarmMission === m.id ? colors.primary : colors.surface },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        { color: alarmMission === m.id ? colors.onPrimary : colors.textPrimary },
+                      ]}
+                    >
+                      {m.label}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              {alarmMission === 'typing' && (
+                <Card padding="md">
+                  <Text style={[styles.bodyMedium, { color: colors.textPrimary, marginBottom: 8 }]}>
+                    Wake-up phrase to type (paste disabled)
+                  </Text>
+                  <TextInput
+                    value={alarmTypingPhrase}
+                    onChangeText={setAlarmTypingPhrase}
+                    placeholder="I am awake and ready to study"
+                    placeholderTextColor={colors.textMuted}
+                    style={[
+                      styles.input,
+                      { backgroundColor: colors.surfaceAlt, color: colors.textPrimary },
+                    ]}
+                  />
+                </Card>
+              )}
+
+              {alarmMission === 'math' && (
+                <View style={{ gap: 10 }}>
+                  <View style={styles.chipsRow}>
+                    {(['easy', 'medium', 'hard'] as const).map((d) => (
                       <TouchableOpacity
-                        key={m.id}
-                        onPress={() => setMissionType(m.id as AlarmMissionType)}
+                        key={d}
+                        onPress={() => setAlarmDifficulty(d)}
                         style={[
                           styles.chip,
-                          { flex: 1, backgroundColor: sel ? colors.primary : colors.surfaceAlt },
+                          { backgroundColor: alarmDifficulty === d ? colors.primarySoft : colors.surface },
                         ]}
                       >
-                        <Text style={{ color: sel ? colors.primaryOnFill : colors.textPrimary, fontSize: 12, fontWeight: '600' }}>
-                          {m.label}
+                        <Text
+                          style={[
+                            styles.chipText,
+                            { color: alarmDifficulty === d ? colors.primaryText : colors.textSecondary },
+                          ]}
+                        >
+                          {d.charAt(0).toUpperCase() + d.slice(1)}
                         </Text>
                       </TouchableOpacity>
-                    );
-                  })}
+                    ))}
+                  </View>
+                  <TimeDurationPicker
+                    compact
+                    fields={[
+                      {
+                        key: 'minutes',
+                        label: 'Problems count',
+                        value: alarmMissionCount,
+                        min: 1,
+                        max: 10,
+                      },
+                    ]}
+                    onChange={(_, v) => setAlarmMissionCount(v)}
+                  />
                 </View>
+              )}
 
-                {missionType === 'math' && (
-                  <View style={{ gap: 10 }}>
-                    <View style={styles.pillsRow}>
-                      {(['easy', 'medium', 'hard'] as MathDifficulty[]).map((diff) => {
-                        const sel = mathDifficulty === diff;
-                        return (
-                          <TouchableOpacity
-                            key={diff}
-                            onPress={() => setMathDifficulty(diff)}
-                            style={[
-                              styles.chip,
-                              {
-                                flex: 1,
-                                backgroundColor: sel ? colors.primary : colors.surfaceAlt,
-                                borderWidth: 1,
-                                borderColor: sel ? colors.primary : colors.border,
-                              },
-                            ]}
-                          >
-                            <Text
-                              style={{
-                                color: sel ? colors.primaryOnFill : colors.textPrimary,
-                                fontSize: 12,
-                                fontWeight: '600',
-                              }}
-                            >
-                              {diff.toUpperCase()}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
-                    </View>
-                    <View style={styles.rowBetween}>
-                      <Text style={[styles.bodySmall, { color: colors.textSecondary }]}>
-                        Problems to solve: {mathCount}
+              {alarmMission === 'qr' && (
+                <Card padding="md">
+                  <View style={styles.rowBetween}>
+                    <View style={styles.rowStart}>
+                      <QrCodeIcon size={18} color={colors.primaryText} />
+                      <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
+                        {alarmQrValue ? 'QR / Barcode Registered' : 'No code scanned yet'}
                       </Text>
-                      <View style={{ flexDirection: 'row', gap: 8 }}>
-                        <Button title="−" size="sm" variant="secondary" onPress={() => setMathCount((c) => Math.max(1, c - 1))} />
-                        <Button title="+" size="sm" variant="secondary" onPress={() => setMathCount((c) => Math.min(5, c + 1))} />
-                      </View>
                     </View>
+                    <Button title="Scan" size="sm" onPress={openQrScannerInline} />
                   </View>
-                )}
+                  <TextInput
+                    value={alarmQrLabel}
+                    onChangeText={setAlarmQrLabel}
+                    placeholder="Where is this code? (e.g. Bathroom mirror)"
+                    placeholderTextColor={colors.textMuted}
+                    style={[
+                      styles.input,
+                      { backgroundColor: colors.surfaceAlt, color: colors.textPrimary, marginTop: 10 },
+                    ]}
+                  />
+                </Card>
+              )}
 
-                {missionType === 'typing' && (
-                  <View style={{ gap: 8 }}>
-                    <Text style={[styles.caption, { color: colors.textSecondary }]}>
-                      Exact wake-up sentence to type (paste disabled):
+              <Card padding="md">
+                <View style={styles.rowBetween}>
+                  <View style={{ flex: 1, marginRight: 10 }}>
+                    <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
+                      Escalate volume if not dismissed
                     </Text>
-                    <TextInput
-                      value={typingPhrase}
-                      onChangeText={setTypingPhrase}
-                      multiline
-                      style={[styles.input, { minHeight: 68, backgroundColor: colors.surfaceAlt, borderColor: colors.border, color: colors.textPrimary }]}
-                    />
-                  </View>
-                )}
-
-                {missionType === 'qr' && (
-                  <View style={{ gap: 10 }}>
-                    <Text style={[styles.bodySmall, { color: colors.textSecondary }]}>
-                      Scan any barcode or QR code placed away from your bed (like a textbook cover, toothpaste tube, or study desk card).
+                    <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 2 }]}>
+                      Power-off menu blocking & automatic restart after phone reboot are always active while ringing.
                     </Text>
-                    <TextInput
-                      value={qrTargetLabel}
-                      onChangeText={setQrTargetLabel}
-                      placeholder="Item name (e.g. Desk Textbook Barcode)"
-                      placeholderTextColor={colors.textMuted}
-                      style={[styles.input, { backgroundColor: colors.surfaceAlt, borderColor: colors.border, color: colors.textPrimary }]}
-                    />
-                    <Button
-                      title={qrTargetValue ? 'Re-Scan QR / Barcode' : 'Scan QR / Barcode Now'}
-                      onPress={handleOpenQrRegister}
-                      variant="secondary"
-                      icon={<QrCodeIcon size={17} color={colors.textPrimary} />}
-                    />
-                    {qrTargetValue ? (
-                      <Text style={[styles.caption, { color: colors.success }]}>
-                        Code registered successfully. (An 8-problem hard math backup is built in if you travel away from this item.)
-                      </Text>
-                    ) : null}
                   </View>
-                )}
+                  <Switch
+                    value={alarmEscalate}
+                    onValueChange={setAlarmEscalate}
+                    trackColor={{ false: colors.borderStrong, true: colors.primary }}
+                    thumbColor="#FFFFFF"
+                  />
+                </View>
               </Card>
 
-              <Button
-                title="Save Wake-Up Alarm"
-                onPress={handleSaveNewAlarm}
-                variant="primary"
-                size="lg"
-                fullWidth
-                icon={<BellIcon size={18} color={colors.primaryOnFill} />}
-              />
+              <Button title="Save Wake-Up Alarm" size="lg" onPress={handleSaveAlarm} fullWidth />
             </ScrollView>
-          </View>
-        )}
+          )}
+        </View>
       </Modal>
 
       <BottomNav />
@@ -968,95 +1097,98 @@ export default function FocusScreen() {
 
 const styles = StyleSheet.create({
   screen: { flex: 1 },
-  scroll: { flex: 1 },
-  scrollContent: { paddingHorizontal: 20, paddingBottom: 28 },
-  segmentWrap: { paddingHorizontal: 20, marginBottom: 14 },
+  segmentWrap: { paddingHorizontal: 16, paddingBottom: 12 },
   segmentBar: {
     flexDirection: 'row',
-    borderRadius: 10,
-    borderWidth: 1,
-    padding: 3,
+    borderRadius: 999,
+    padding: 4,
     gap: 4,
   },
   segmentBtn: {
     flex: 1,
-    paddingVertical: 8,
-    borderRadius: 8,
-    alignItems: 'center',
-  },
-  segmentText: { fontSize: 12 },
-  gap: { marginBottom: 14 },
-  rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
-  flex1: { flex: 1 },
-  cardTitle: { fontSize: 16, lineHeight: 21 },
-  bodyMedium: { fontSize: 14, fontWeight: '600' },
-  bodySmall: { fontSize: 13, lineHeight: 19 },
-  caption: { fontSize: 12, lineHeight: 16 },
-  monoSmall: { fontSize: 13, fontWeight: '600', fontVariant: ['tabular-nums'] },
-  bigTimer: {
-    fontSize: 48,
-    fontWeight: '700',
-    marginVertical: 14,
-    fontVariant: ['tabular-nums'],
-  },
-  alarmTimeText: { fontSize: 26, fontWeight: '700', fontVariant: ['tabular-nums'] },
-  pillBadge: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 999 },
-  pillBadgeText: { fontSize: 11, fontWeight: '600' },
-  pillsRow: { flexDirection: 'row', gap: 8 },
-  chip: {
     paddingVertical: 9,
-    paddingHorizontal: 10,
-    borderRadius: 8,
+    borderRadius: 999,
     alignItems: 'center',
-    justifyContent: 'center',
   },
+  segmentText: { fontSize: 13, fontWeight: '600' },
+  scroll: { flex: 1 },
+  scrollContent: { paddingHorizontal: 16, paddingBottom: 36 },
+  gap: { marginBottom: 14 },
+  rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  rowStart: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  cardTitle: { fontSize: 15, fontWeight: '600' },
+  sectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
+  sectionTitle: { fontSize: 16, fontWeight: '600' },
+  bodyMedium: { fontSize: 14, fontWeight: '600' },
+  caption: { fontSize: 13, lineHeight: 18 },
+  microSub: { fontSize: 11, marginTop: 2 },
+  bigClock: { fontSize: 42, fontWeight: '700', textAlign: 'center', marginVertical: 14 },
+  chipsRow: { flexDirection: 'row', gap: 8, flexWrap: 'wrap' },
+  chip: { paddingHorizontal: 13, paddingVertical: 8, borderRadius: 999 },
+  chipText: { fontSize: 12, fontWeight: '600' },
+  accordionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 15,
+    borderRadius: 20,
+    marginBottom: 10,
+  },
+  accordionBody: { marginBottom: 12, marginTop: -4 },
+  pingCode: { fontSize: 28, fontWeight: '700', letterSpacing: 6, textAlign: 'center', marginVertical: 10 },
+  inputRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  input: {
+    flex: 1,
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    fontSize: 14,
+  },
+  addBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+  },
+  addBtnText: { fontSize: 13, fontWeight: '600' },
+  alarmTime: { fontSize: 26, fontWeight: '700' },
   habitRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
     paddingVertical: 12,
+    paddingHorizontal: 6,
   },
-  checkBox: {
+  checkCircle: {
     width: 24,
     height: 24,
-    borderRadius: 6,
-    borderWidth: 1.5,
+    borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  inlineAddRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  input: {
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 14,
+  examBadge: { fontSize: 13, fontWeight: '700' },
+  modalFull: { flex: 1, paddingTop: 48, paddingHorizontal: 18 },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 16,
   },
-  timePickerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 12 },
-  timeUnit: { alignItems: 'center' },
+  modalTitle: { fontSize: 20, fontWeight: '600' },
   weekdaysRow: { flexDirection: 'row', justifyContent: 'space-between', gap: 6 },
   dayCircle: {
     width: 38,
     height: 38,
     borderRadius: 19,
-    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  scannerOverlay: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: 64,
-    paddingHorizontal: 24,
-    backgroundColor: 'rgba(24,25,23,0.45)',
-  },
-  scannerTitle: { color: '#F8F4E9', fontSize: 18, fontWeight: '700', textAlign: 'center' },
-  scannerFrame: {
-    width: 230,
-    height: 230,
-    borderWidth: 2,
-    borderColor: '#74BA91',
-    borderRadius: 16,
-  },
+  cameraFrame: { flex: 1, borderRadius: 24, overflow: 'hidden', marginBottom: 24 },
 });

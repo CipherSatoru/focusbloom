@@ -24,8 +24,8 @@ import com.focusbloom.app.R
  *
  * Anti-AI & Zero-Loophole guarantees:
  * - NO "Ignore" button, NO "5 more minutes" button, NO emojis.
- * - Matches FocusBloom's exact warm linen paper (#F8F4E9) & dark charcoal (#181917)
- *   WCAG AA palette, serif display heading, and custom VectorDrawable botanical shield.
+ * - Matches FocusBloom's exact Material 3 / Gemini light (#F0F4F9) & dark (#131314)
+ *   WCAG AA palette, clean sans-serif display heading, pill CTA, and botanical shield icon.
  * - Single action: "Return to Focus" (sends user cleanly back to Home screen).
  */
 object BlockOverlayManager {
@@ -42,12 +42,12 @@ object BlockOverlayManager {
         isTamperAlert: Boolean = false,
         onReturnHome: () -> Unit
     ) {
-        val now = System.currentTimeMillis()
-        if (currentOverlay != null && now - lastShownMs < 600L) return
-        lastShownMs = now
-
         mainHandler.post {
             try {
+                val now = System.currentTimeMillis()
+                if (currentOverlay != null && now - lastShownMs < 600L) return@post
+                lastShownMs = now
+
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
                     onReturnHome()
                     return@post
@@ -57,29 +57,29 @@ object BlockOverlayManager {
                 val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
                 val isDark = resolveIsDark(context)
 
-                val bgColor = Color.parseColor(if (isDark) "#181917" else "#F8F4E9")
-                val cardBg = Color.parseColor(if (isDark) "#222420" else "#FFFFFF")
-                val cardBorder = Color.parseColor(if (isDark) "#373B34" else "#DCD2BF")
-                val inkPrimary = Color.parseColor(if (isDark) "#EDEAE2" else "#1E211E")
-                val inkSecondary = Color.parseColor(if (isDark) "#B5B3AA" else "#555952")
+                val bgColor = Color.parseColor(if (isDark) "#131314" else "#F0F4F9")
+                val cardBg = Color.parseColor(if (isDark) "#1E1F20" else "#FFFFFF")
+                val cardBorder = Color.parseColor(if (isDark) "#333537" else "#E1E5EB")
+                val inkPrimary = Color.parseColor(if (isDark) "#E3E3E3" else "#1F1F1F")
+                val inkSecondary = Color.parseColor(if (isDark) "#C4C7C5" else "#444746")
                 val badgeBg = Color.parseColor(
                     when {
-                        isTamperAlert && isDark -> "#38211E"
-                        isTamperAlert -> "#F8E8E5"
-                        isDark -> "#1F3327"
-                        else -> "#E6EFE9"
+                        isTamperAlert && isDark -> "#3C1E1E"
+                        isTamperAlert -> "#FCE8E6"
+                        isDark -> "#1D2C44"
+                        else -> "#E8F0FE"
                     }
                 )
                 val badgeInk = Color.parseColor(
                     when {
-                        isTamperAlert && isDark -> "#E58879"
-                        isTamperAlert -> "#A64234"
-                        isDark -> "#74BA91"
-                        else -> "#244B36"
+                        isTamperAlert && isDark -> "#F28B82"
+                        isTamperAlert -> "#C5221F"
+                        isDark -> "#8AB4F8"
+                        else -> "#1A73E8"
                     }
                 )
-                val btnBg = Color.parseColor(if (isDark) "#2E6346" else "#244B36")
-                val btnInk = Color.parseColor("#F8F4E9")
+                val btnBg = Color.parseColor(if (isDark) "#8AB4F8" else "#1A73E8")
+                val btnInk = Color.parseColor(if (isDark) "#041E49" else "#FFFFFF")
 
                 fun dp(value: Int): Int = TypedValue.applyDimension(
                     TypedValue.COMPLEX_UNIT_DIP,
@@ -91,7 +91,7 @@ object BlockOverlayManager {
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.CENTER
                     setBackgroundColor(bgColor)
-                    setPadding(dp(28), dp(48), dp(28), dp(48))
+                    setPadding(dp(24), dp(48), dp(24), dp(48))
                     isClickable = true
                     isFocusable = true
                     isFocusableInTouchMode = true
@@ -114,7 +114,7 @@ object BlockOverlayManager {
                     setPadding(dp(24), dp(28), dp(24), dp(28))
                     background = GradientDrawable().apply {
                         setColor(cardBg)
-                        cornerRadius = dp(16).toFloat()
+                        cornerRadius = dp(24).toFloat()
                         setStroke(dp(1), cardBorder)
                     }
                 }
@@ -154,7 +154,7 @@ object BlockOverlayManager {
                     text = title
                     setTextColor(inkPrimary)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
-                    typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
                     setLineSpacing(dp(4).toFloat(), 1f)
                 }
                 card.addView(titleView, LinearLayout.LayoutParams(
@@ -183,7 +183,7 @@ object BlockOverlayManager {
                     setPadding(dp(20), dp(14), dp(20), dp(14))
                     background = GradientDrawable().apply {
                         setColor(btnBg)
-                        cornerRadius = dp(10).toFloat()
+                        cornerRadius = dp(999).toFloat()
                     }
                     setOnClickListener {
                         dismissImmediate(context)

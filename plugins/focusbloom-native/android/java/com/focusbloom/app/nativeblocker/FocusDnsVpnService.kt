@@ -43,6 +43,8 @@ class FocusDnsVpnService : VpnService() {
         private const val VIRTUAL_DNS_IPV6 = "fd00:1:fd00:1::2"
         private const val UPSTREAM_DNS_PRIMARY = "1.1.1.1"
         private const val UPSTREAM_DNS_FALLBACK = "8.8.8.8"
+        private const val UPSTREAM_DNS_IPV6_PRIMARY = "2606:4700:4700::1111"
+        private const val UPSTREAM_DNS_IPV6_FALLBACK = "2001:4860:4860::8888"
 
         @Volatile
         var isRunning: Boolean = false
@@ -78,6 +80,10 @@ class FocusDnsVpnService : VpnService() {
     private var vpnInterface: ParcelFileDescriptor? = null
     private var readerThread: Thread? = null
     private var forwardPool: ExecutorService? = null
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
+    private var tunnelHasIpv6: Boolean = false
 
     @Volatile
     private var running = false
@@ -139,6 +145,113 @@ class FocusDnsVpnService : VpnService() {
         }
     }
 
+    private fun getUnderlyingInternetNetworks(): List<android.net.Network> {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return emptyList()
+            @Suppress("DEPRECATION")
+            val all = cm.allNetworks ?: return emptyList()
+            all.filter { net ->
+                val caps = cm.getNetworkCapabilities(net) ?: return@filter false
+                caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun hasActiveIpv6(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return false
+            for (net in getUnderlyingInternetNetworks()) {
+                val lp = cm.getLinkProperties(net) ?: continue
+                if (lp.linkAddresses.any { it.address is java.net.Inet6Address && !it.address.isLinkLocalAddress }) {
+                    return true
+                }
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun getUpstreamDnsList(): List<InetAddress> {
+        val list = mutableListOf<InetAddress>()
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            if (cm != null) {
+                for (net in getUnderlyingInternetNetworks()) {
+                    val lp = cm.getLinkProperties(net) ?: continue
+                    lp.dnsServers.forEach { addr ->
+                        val host = addr.hostAddress ?: ""
+                        if (host != VIRTUAL_DNS_IPV4 &&
+                            host != VIRTUAL_DNS_IPV6 &&
+                            host != LOCAL_TUN_IPV4 &&
+                            host != LOCAL_TUN_IPV6
+                        ) {
+                            list.add(addr)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            list.add(InetAddress.getByName(UPSTREAM_DNS_FALLBACK))
+            list.add(InetAddress.getByName(UPSTREAM_DNS_PRIMARY))
+            if (hasActiveIpv6()) {
+                list.add(InetAddress.getByName(UPSTREAM_DNS_IPV6_PRIMARY))
+                list.add(InetAddress.getByName(UPSTREAM_DNS_IPV6_FALLBACK))
+            }
+        } catch (_: Exception) {
+        }
+        return list.distinctBy { it.hostAddress }
+    }
+
+    private fun registerUnderlyingNetworkCallback() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return
+            unregisterUnderlyingNetworkCallback()
+            val req = android.net.NetworkRequest.Builder()
+                .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onLinkPropertiesChanged(
+                    network: android.net.Network,
+                    linkProperties: android.net.LinkProperties
+                ) {
+                    if (!running) return
+                    val nowIpv6 = hasActiveIpv6()
+                    if (nowIpv6 != tunnelHasIpv6) {
+                        restartTunnelSafely()
+                    }
+                }
+            }
+            networkCallback = cb
+            cm.registerNetworkCallback(req, cb)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterUnderlyingNetworkCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {
+        }
+    }
+
+    @Synchronized
+    private fun restartTunnelSafely() {
+        if (!running) return
+        stopVpn()
+        startTunnel()
+    }
+
+    @Synchronized
     private fun startTunnel() {
         try {
             val builder = Builder()
@@ -148,13 +261,18 @@ class FocusDnsVpnService : VpnService() {
                 .addDnsServer(VIRTUAL_DNS_IPV4)
                 .setMtu(1500)
 
-            // Dual-stack IPv6 virtual DNS route closes IPv6 DNS leaks on 4G/5G/Wi-Fi
-            try {
-                builder
-                    .addAddress(LOCAL_TUN_IPV6, 128)
-                    .addRoute(VIRTUAL_DNS_IPV6, 128)
-                    .addDnsServer(VIRTUAL_DNS_IPV6)
-            } catch (_: Exception) {
+            // Attach IPv6 virtual DNS whenever an underlying non-VPN network carries global IPv6
+            val ipv6Active = hasActiveIpv6()
+            var attachedIpv6 = false
+            if (ipv6Active) {
+                try {
+                    builder
+                        .addAddress(LOCAL_TUN_IPV6, 128)
+                        .addRoute(VIRTUAL_DNS_IPV6, 128)
+                        .addDnsServer(VIRTUAL_DNS_IPV6)
+                    attachedIpv6 = true
+                } catch (_: Exception) {
+                }
             }
 
             try {
@@ -163,22 +281,27 @@ class FocusDnsVpnService : VpnService() {
             }
 
             vpnInterface = builder.establish() ?: return
+            tunnelHasIpv6 = attachedIpv6
             running = true
             isRunning = true
-            forwardPool = Executors.newFixedThreadPool(4)
+            forwardPool = Executors.newFixedThreadPool(8)
 
             readerThread = Thread({ runPacketLoop() }, "FocusDnsVpnReader").apply {
                 isDaemon = true
                 start()
             }
+            registerUnderlyingNetworkCallback()
         } catch (_: Exception) {
             stopVpn()
         }
     }
 
+    @Synchronized
     private fun stopVpn() {
         running = false
         isRunning = false
+        tunnelHasIpv6 = false
+        unregisterUnderlyingNetworkCallback()
         try {
             vpnInterface?.close()
         } catch (_: Exception) {
@@ -253,7 +376,7 @@ class FocusDnsVpnService : VpnService() {
     }
 
     private fun handleIpv6Udp(packet: ByteArray, output: FileOutputStream) {
-        if (packet.size < 48) return // 40-byte IPv6 header + 8-byte UDP header
+        if (packet.size < 48) return
         val nextHeader = packet[6].toInt() and 0xFF
         if (nextHeader != 17) return
 
@@ -279,19 +402,16 @@ class FocusDnsVpnService : VpnService() {
     private fun resolveOrBlockDns(dnsQuery: ByteArray): ByteArray? {
         if (dnsQuery.size < 12) return null
         val parsed = parseDnsQuestion(dnsQuery)
-        val blockedDomains = BlockerEngine.getActiveBlockedDomains(this)
-        return if (parsed != null && SocialCatalog.matchesBlockedDomain(parsed.first, blockedDomains) != null) {
-            BlockerEngine.recordBlockedAttempt(this, parsed.first)
-            buildNxDomainResponse(dnsQuery, parsed.second)
-        } else {
-            forwardDnsQuery(dnsQuery)
+        if (parsed != null && !SocialCatalog.isEducationalAllowedHost(parsed.first)) {
+            val blockedDomains = BlockerEngine.getActiveBlockedDomains(this)
+            if (SocialCatalog.matchesBlockedDomain(parsed.first, blockedDomains) != null) {
+                BlockerEngine.recordBlockedAttempt(this, parsed.first)
+                return buildNxDomainResponse(dnsQuery, parsed.second)
+            }
         }
+        return forwardDnsQuery(dnsQuery)
     }
 
-    /**
-     * Parses QNAME and returns Pair(domain, questionEndOffset) where questionEndOffset
-     * points immediately after QNAME + null terminator + QTYPE(2) + QCLASS(2).
-     */
     private fun parseDnsQuestion(dns: ByteArray): Pair<String, Int>? {
         if (dns.size < 17) return null
         val labels = mutableListOf<String>()
@@ -306,20 +426,15 @@ class FocusDnsVpnService : VpnService() {
             labels.add(String(dns, pos + 1, len, Charsets.US_ASCII))
             pos += 1 + len
         }
-        val questionEnd = pos + 4 // QTYPE (2) + QCLASS (2)
+        val questionEnd = pos + 4
         if (labels.isEmpty() || questionEnd > dns.size) return null
         return Pair(labels.joinToString(".").lowercase(Locale.ROOT), questionEnd)
     }
 
-    /**
-     * RFC 1035 compliant NXDOMAIN response: truncates strictly at questionEndOffset
-     * (stripping trailing EDNS0 OPT record bytes when ARCOUNT is zeroed).
-     */
     private fun buildNxDomainResponse(query: ByteArray, questionEndOffset: Int): ByteArray {
         val resp = query.copyOfRange(0, questionEndOffset)
-        resp[2] = ((query[2].toInt() and 0x01) or 0x81).toByte() // QR=1, RD preserved, RA=1
-        resp[3] = 0x83.toByte() // RA=1, RCODE=3 (NXDOMAIN)
-        // QDCOUNT = 1, ANCOUNT = 0, NSCOUNT = 0, ARCOUNT = 0
+        resp[2] = ((query[2].toInt() and 0x01) or 0x81).toByte()
+        resp[3] = 0x83.toByte()
         resp[4] = 0; resp[5] = 1
         resp[6] = 0; resp[7] = 0
         resp[8] = 0; resp[9] = 0
@@ -328,13 +443,15 @@ class FocusDnsVpnService : VpnService() {
     }
 
     private fun forwardDnsQuery(query: ByteArray): ByteArray? {
-        for (upstream in listOf(UPSTREAM_DNS_PRIMARY, UPSTREAM_DNS_FALLBACK)) {
+        for (addr in getUpstreamDnsList()) {
             var socket: DatagramSocket? = null
             try {
                 socket = DatagramSocket()
-                protect(socket)
-                socket.soTimeout = 2000
-                val addr = InetAddress.getByName(upstream)
+                if (!protect(socket)) {
+                    socket.close()
+                    continue
+                }
+                socket.soTimeout = 2500
                 socket.send(DatagramPacket(query, query.size, addr, 53))
                 val respBuf = ByteArray(1500)
                 val respPkt = DatagramPacket(respBuf, respBuf.size)
@@ -355,7 +472,8 @@ class FocusDnsVpnService : VpnService() {
         dstPort: Int,
         payload: ByteArray
     ): ByteArray {
-        val totalLen = 20 + 8 + payload.size
+        val udpLen = 8 + payload.size
+        val totalLen = 20 + udpLen
         val buf = ByteBuffer.allocate(totalLen)
         buf.put(0x45.toByte())
         buf.put(0x00.toByte())
@@ -370,15 +488,48 @@ class FocusDnsVpnService : VpnService() {
 
         buf.putShort(srcPort.toShort())
         buf.putShort(dstPort.toShort())
-        buf.putShort((8 + payload.size).toShort())
+        buf.putShort(udpLen.toShort())
         buf.putShort(0.toShort())
         buf.put(payload)
 
         val arr = buf.array()
-        val checksum = computeChecksum(arr, 0, 20)
-        arr[10] = ((checksum ushr 8) and 0xFF).toByte()
-        arr[11] = (checksum and 0xFF).toByte()
+        val ipChecksum = computeChecksum(arr, 0, 20)
+        arr[10] = ((ipChecksum ushr 8) and 0xFF).toByte()
+        arr[11] = (ipChecksum and 0xFF).toByte()
+
+        val udpChecksum = computeIpv4UdpChecksum(srcIp, dstIp, arr, 20, udpLen)
+        arr[26] = ((udpChecksum ushr 8) and 0xFF).toByte()
+        arr[27] = (udpChecksum and 0xFF).toByte()
         return arr
+    }
+
+    private fun computeIpv4UdpChecksum(
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        packet: ByteArray,
+        udpOffset: Int,
+        udpLen: Int
+    ): Int {
+        var sum = 0
+        for (i in 0 until 4 step 2) {
+            sum += ((srcIp[i].toInt() and 0xFF) shl 8) or (srcIp[i + 1].toInt() and 0xFF)
+            sum += ((dstIp[i].toInt() and 0xFF) shl 8) or (dstIp[i + 1].toInt() and 0xFF)
+        }
+        sum += 17
+        sum += udpLen
+        var i = udpOffset
+        val end = udpOffset + udpLen
+        while (i < end) {
+            val high = packet[i].toInt() and 0xFF
+            val low = if (i + 1 < end) packet[i + 1].toInt() and 0xFF else 0
+            sum += (high shl 8) or low
+            i += 2
+        }
+        while ((sum ushr 16) != 0) {
+            sum = (sum and 0xFFFF) + (sum ushr 16)
+        }
+        val res = sum.inv() and 0xFFFF
+        return if (res == 0) 0xFFFF else res
     }
 
     private fun buildIpv6UdpReply(
@@ -390,19 +541,17 @@ class FocusDnsVpnService : VpnService() {
     ): ByteArray {
         val udpLen = 8 + payload.size
         val buf = ByteBuffer.allocate(40 + udpLen)
-        // IPv6 header (40 bytes)
-        buf.putInt(0x60000000) // Version 6
+        buf.putInt(0x60000000)
         buf.putShort(udpLen.toShort())
-        buf.put(17.toByte()) // Next Header = UDP
-        buf.put(64.toByte()) // Hop Limit
+        buf.put(17.toByte())
+        buf.put(64.toByte())
         buf.put(srcIp)
         buf.put(dstIp)
 
-        // UDP header (8 bytes)
         buf.putShort(srcPort.toShort())
         buf.putShort(dstPort.toShort())
         buf.putShort(udpLen.toShort())
-        buf.putShort(0.toShort()) // Checksum placeholder
+        buf.putShort(0.toShort())
         buf.put(payload)
 
         val arr = buf.array()

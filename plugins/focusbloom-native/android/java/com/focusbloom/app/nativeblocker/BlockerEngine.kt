@@ -812,6 +812,10 @@ object BlockerEngine {
     // ─── Active Focus Session (Survives Reboots — M1 Fixed) ────────────
 
     fun startFocusSession(context: Context, durationMinutes: Int, strict: Boolean): ActiveFocusSession {
+        return startFocusSessionSeconds(context, durationMinutes.coerceIn(1, 1440) * 60, strict)
+    }
+
+    fun startFocusSessionSeconds(context: Context, durationSeconds: Int, strict: Boolean): ActiveFocusSession {
         synchronized(lock) {
             val prefs = getPrefs(context)
             val existing = getActiveFocusSessionLocked(context, prefs)
@@ -819,7 +823,7 @@ object BlockerEngine {
                 return existing
             }
             val nowElapsed = SystemClock.elapsedRealtime()
-            val sec = durationMinutes.coerceIn(5, 240) * 60
+            val sec = durationSeconds.coerceIn(30, 86_400)
             val durMs = sec * 1000L
             val boot = getBootCount(context)
             val session = ActiveFocusSession(
@@ -1205,9 +1209,15 @@ object BlockerEngine {
             val groupUsedSec = groupUsedLocked(usage, packageName)
             val appLabel = friendlyAppName(context, packageName)
 
+            val hasExplicitCustomPlan = plan != null && !plan.blockAllSocial && plan.rules.isNotEmpty()
+
             if (activeFocus != null) {
-                val isGoverned = (plan != null && resolveDailyLimitSecondsLocked(context, plan, packageName) != null) ||
-                    SocialCatalog.matchesSocialHeuristic(packageName, appLabel)
+                val isGoverned = if (hasExplicitCustomPlan) {
+                    resolveDailyLimitSecondsLocked(context, plan!!, packageName) != null
+                } else {
+                    (plan != null && resolveDailyLimitSecondsLocked(context, plan, packageName) != null) ||
+                        SocialCatalog.matchesSocialHeuristic(packageName, appLabel)
+                }
                 if (isGoverned) {
                     val minsLeft = max(1, (activeFocus.remainingMs / 60_000L).toInt() + 1)
                     return@synchronized Pair(
@@ -1229,15 +1239,19 @@ object BlockerEngine {
             val tzOffsetNow = plan?.anchoredTzOffsetMs ?: TimeZone.getDefault().getOffset(trustedUtcNow).toLong()
             val dayKeyNow = dayIndexToKey(prefs.getLong("logical_day_index", (trustedUtcNow + tzOffsetNow) / DAY_MS))
 
-            val isSocialOrGoverned = (plan != null && resolveDailyLimitSecondsLocked(context, plan, packageName) != null) ||
-                SocialCatalog.matchesSocialHeuristic(packageName, appLabel)
+            val isSocialOrGoverned = if (hasExplicitCustomPlan) {
+                resolveDailyLimitSecondsLocked(context, plan!!, packageName) != null
+            } else {
+                (plan != null && resolveDailyLimitSecondsLocked(context, plan, packageName) != null) ||
+                    SocialCatalog.matchesSocialHeuristic(packageName, appLabel)
+            }
             if (isSocialOrGoverned && StudentAlarmEngine.isBedtimeActiveAt(context, trustedUtcNow, tzOffsetNow)) {
                 return@synchronized Pair(
                     BlockDecision(
                         blocked = true,
                         reason = "bedtime_lock",
                         displayTitle = "Bedtime wind-down active",
-                        detailMessage = "Social apps are locked during your sleep window so you wake up rested for tomorrow.",
+                        detailMessage = "Blocked apps are locked during your sleep window so you wake up rested for tomorrow.",
                         usedSecondsToday = groupUsedSec,
                         limitSecondsToday = 0
                     ),
@@ -1250,7 +1264,7 @@ object BlockerEngine {
                         blocked = true,
                         reason = "morning_lock",
                         displayTitle = "Morning routine lock",
-                        detailMessage = "Social apps stay locked until you complete your wake-up alarm mission or first focus session.",
+                        detailMessage = "Blocked apps stay locked until you complete your wake-up alarm mission or first focus session.",
                         usedSecondsToday = groupUsedSec,
                         limitSecondsToday = 0
                     ),
@@ -1300,7 +1314,7 @@ object BlockerEngine {
             }
 
             if (groupUsedSec >= limitSec) {
-                val limitMins = limitSec / 60
+                val limitMins = max(1, (limitSec + 59) / 60)
                 return@synchronized Pair(
                     BlockDecision(
                         blocked = true,
@@ -1330,17 +1344,26 @@ object BlockerEngine {
             val trustedUtcNow = getTrustedUtcMsLocked(context, prefs)
             val tzOffsetNow = plan?.anchoredTzOffsetMs ?: TimeZone.getDefault().getOffset(trustedUtcNow).toLong()
             val dayKeyNow = dayIndexToKey(prefs.getLong("logical_day_index", (trustedUtcNow + tzOffsetNow) / DAY_MS))
+            val hasExplicitCustomPlan = plan != null && !plan.blockAllSocial && plan.rules.isNotEmpty()
+            val onlineSocial = if (SocialDomainSyncManager.isEnabled(context)) {
+                SocialDomainSyncManager.getCachedDomains(context)
+            } else {
+                emptySet()
+            }
 
-            val result = mutableSetOf<String>()
-            if (activeFocus != null ||
+            val result = HashSet<String>(64)
+            val inSessionOrRoutine = activeFocus != null ||
                 StudentAlarmEngine.isBedtimeActiveAt(context, trustedUtcNow, tzOffsetNow) ||
                 StudentAlarmEngine.isMorningLockActiveForDay(context, dayKeyNow)
-            ) {
+
+            if (inSessionOrRoutine && !hasExplicitCustomPlan) {
                 result.addAll(SocialCatalog.ALL_SOCIAL_DOMAINS)
+                result.addAll(onlineSocial)
             }
             if (plan != null && isTodayInPlanScheduleLocked(prefs, plan)) {
                 if (plan.blockAllSocial) {
                     result.addAll(SocialCatalog.ALL_SOCIAL_DOMAINS)
+                    result.addAll(onlineSocial)
                 }
                 for (pkg in plan.rules.keys) {
                     result.addAll(SocialCatalog.domainsForPackage(pkg))
@@ -1463,28 +1486,30 @@ object BlockerEngine {
             dayKey
         )
 
-        if (streak == 7) {
-            appendXpEventLocked(prefs, "milestone:streak7:$dayKey", 300, "7-day clean streak milestone", dayKey)
-        } else if (streak == 14) {
-            appendXpEventLocked(prefs, "milestone:streak14:$dayKey", 600, "14-day clean streak milestone", dayKey)
+        if (streak > 0 && streak % 7 == 0) {
+            val tokens = (prefs.getInt("streak_freeze_tokens", 0) + 1).coerceAtMost(3)
+            prefs.edit().putInt("streak_freeze_tokens", tokens).apply()
+            val bonus = if (streak == 7) 300 else if (streak == 14) 600 else 400
+            appendXpEventLocked(prefs, "milestone:streak$streak:$dayKey", bonus, "$streak-day clean streak milestone (+1 Freeze Shield)", dayKey)
         }
     }
 
     private fun markPlanCompletedForXpLocked(prefs: SharedPreferences, plan: CommitmentPlan) {
-        if (!hasRealPlan(plan) || plan.durationDays < 30) return
-        val key = "milestone:month:${plan.planId}"
+        if (!hasRealPlan(plan) || plan.durationDays < 7) return
+        val key = "milestone:plan:${plan.planId}"
         val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
-        appendXpEventLocked(prefs, key, 2000, "30-day strict plan completed", dayKey)
+        val bonus = if (plan.durationDays >= 30) 2000 else plan.durationDays * 50
+        appendXpEventLocked(prefs, key, bonus, "${plan.durationDays}-day strict plan completed", dayKey)
     }
 
     private fun awardFocusSessionXpLocked(prefs: SharedPreferences, sessionId: String, minutes: Int) {
         if (prefs.getBoolean("clock_tampered", false)) return
-        if (minutes < 10) return
+        if (minutes < 1) return
         val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
         val capKey = "focus_xp_day_$dayKey"
         val usedToday = prefs.getInt(capKey, 0)
-        val rawXp = 25 + minutes
-        val grant = rawXp.coerceAtMost((300 - usedToday).coerceAtLeast(0))
+        val rawXp = if (minutes >= 10) 25 + minutes else 10 + minutes
+        val grant = rawXp.coerceAtMost((350 - usedToday).coerceAtLeast(0))
         if (grant <= 0) return
         if (appendXpEventLocked(prefs, "focus:$sessionId", grant, "Focus session ($minutes min)", dayKey)) {
             prefs.edit().putInt(capKey, usedToday + grant).apply()
@@ -1512,6 +1537,43 @@ object BlockerEngine {
             val ok = appendXpEventLocked(prefs, eventKey, grant, "Habit completed: $safeName", dayKey)
             if (ok) {
                 prefs.edit().putInt(capKey, usedToday + grant).apply()
+                Pair(grant, action)
+            } else {
+                Pair(0, action)
+            }
+        }
+        dispatchPostLockDpm(context, postAction)
+        return awarded
+    }
+
+    fun claimDailyQuestXp(context: Context, questId: String, label: String, amount: Int): Int {
+        val safeId = questId.trim().take(48)
+        val safeLabel = label.trim().take(80).ifEmpty { "Daily quest" }
+        val boundedAmt = amount.coerceIn(10, 120)
+        if (safeId.isEmpty()) return 0
+
+        val (awarded, postAction) = synchronized(lock) {
+            val prefs = getPrefs(context)
+            val action = reconcileTimeAndRolloverLocked(context, prefs)
+            if (prefs.getBoolean("clock_tampered", false)) return@synchronized Pair(0, action)
+            val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
+            val eventKey = "quest:$dayKey:$safeId"
+            if (isXpEventAwardedLocked(prefs, eventKey)) return@synchronized Pair(0, action)
+
+            val capKey = "quest_xp_day_$dayKey"
+            val usedToday = prefs.getInt(capKey, 0)
+            val grant = boundedAmt.coerceAtMost((250 - usedToday).coerceAtLeast(0))
+            if (grant <= 0) return@synchronized Pair(0, action)
+
+            val ok = appendXpEventLocked(prefs, eventKey, grant, "Quest claimed: $safeLabel", dayKey)
+            if (ok) {
+                val claimedKey = "quests_claimed_$dayKey"
+                val set = (prefs.getStringSet(claimedKey, emptySet()) ?: emptySet()).toMutableSet()
+                set.add(safeId)
+                prefs.edit()
+                    .putInt(capKey, usedToday + grant)
+                    .putStringSet(claimedKey, set)
+                    .apply()
                 Pair(grant, action)
             } else {
                 Pair(0, action)
@@ -1566,23 +1628,32 @@ object BlockerEngine {
     }
 
     fun getNativeSnapshotJson(context: Context): JSONObject {
+        val domainStatus = SocialDomainSyncManager.getStatus(context)
         val (snap, postAction) = synchronized(lock) {
             val prefs = getPrefs(context)
             val action = reconcileTimeAndRolloverLocked(context, prefs)
             val plan = readPlanLocked(prefs)
             val activeFocus = getActiveFocusSessionLocked(context, prefs)
             val usage = readUsageMapLocked(prefs)
+            val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
+            val claimedQuests = prefs.getStringSet("quests_claimed_$dayKey", emptySet()) ?: emptySet()
 
             val obj = JSONObject()
-            obj.put("logicalDayKey", dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS)))
+            obj.put("logicalDayKey", dayKey)
             obj.put("clockTampered", prefs.getBoolean("clock_tampered", false))
             obj.put("totalXp", prefs.getInt("total_xp", 0))
             obj.put("cleanStreakDays", prefs.getInt("clean_streak_days", 0))
             obj.put("bestStreakDays", prefs.getInt("best_streak_days", 0))
+            obj.put("streakFreezeTokens", prefs.getInt("streak_freeze_tokens", 0))
             obj.put("blockedAttemptsToday", prefs.getInt("blocked_attempts_today", 0))
             obj.put("blockedAttemptsTotal", prefs.getInt("blocked_attempts_total", 0))
             obj.put("tamperEventsToday", prefs.getInt("tamper_events_today", 0))
             obj.put("xpHistory", JSONArray(prefs.getString("xp_history_json", "[]") ?: "[]"))
+            obj.put("claimedQuestIdsToday", JSONArray(claimedQuests.sorted()))
+            obj.put("onlineDomainCount", domainStatus.domainCount)
+            obj.put("onlineDomainLastSyncMs", domainStatus.lastSyncUtcMs)
+            obj.put("onlineDomainSyncEnabled", domainStatus.enabled)
+            obj.put("onlineDomainSourceName", domainStatus.sourceName)
 
             val usageObj = JSONObject()
             usage.forEach { (k, v) -> usageObj.put(k, v) }

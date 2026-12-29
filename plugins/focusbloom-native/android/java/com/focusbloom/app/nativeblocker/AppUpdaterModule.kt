@@ -1,6 +1,7 @@
 package com.focusbloom.app.nativeblocker
 
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
@@ -48,12 +49,363 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         private const val REPO_NAME = "focusbloom"
         private const val LATEST_RELEASE_API = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
         private const val EXPECTED_DOWNLOAD_PREFIX = "https://github.com/$REPO_OWNER/$REPO_NAME/releases/download/"
+        private const val AUTO_UPDATE_CHANNEL_ID = "focusbloom_updates_channel"
+        private const val AUTO_UPDATE_NOTIF_ID = 4208
+        private const val AUTO_UPDATE_PREFS = "focusbloom_auto_update_v1"
+        private const val AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
 
         private val ALLOWED_REDIRECT_HOSTS = setOf(
             "github.com",
             "objects.githubusercontent.com",
             "release-assets.githubusercontent.com"
         )
+
+        private val bgUpdateExecutor = Executors.newSingleThreadExecutor()
+
+        @Volatile
+        private var autoUpdateInFlight = false
+
+        fun isAutoUpdateEnabled(context: Context): Boolean {
+            return context.applicationContext
+                .getSharedPreferences(AUTO_UPDATE_PREFS, Context.MODE_PRIVATE)
+                .getBoolean("auto_update_enabled", true)
+        }
+
+        fun setAutoUpdateEnabled(context: Context, enabled: Boolean) {
+            context.applicationContext
+                .getSharedPreferences(AUTO_UPDATE_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("auto_update_enabled", enabled)
+                .apply()
+        }
+
+        /**
+         * Background automatic release checker + verified auto-downloader.
+         * - Runs at most once every 6 hours (unless forced).
+         * - Downloads & verifies SHA-256 + package + higher versionCode + matching cert.
+         * - In Device Owner mode: silently installs automatically with zero taps.
+         * - On standard Android: posts a one-tap "Update Ready" notification and stages the APK
+         *   for instant installation when FocusBloom opens.
+         */
+        fun checkAndPrepareAutoUpdateAsync(context: Context, force: Boolean = false) {
+            val appCtx = context.applicationContext
+            if (!BlockerEngine.isUserUnlocked(appCtx)) return
+            if (!isAutoUpdateEnabled(appCtx)) return
+            if (autoUpdateInFlight) return
+
+            val prefs = appCtx.getSharedPreferences(AUTO_UPDATE_PREFS, Context.MODE_PRIVATE)
+            val now = System.currentTimeMillis()
+            val lastCheck = prefs.getLong("last_auto_check_ms", 0L)
+            if (!force && lastCheck > 0L && (now - lastCheck) < AUTO_CHECK_INTERVAL_MS) return
+
+            autoUpdateInFlight = true
+            bgUpdateExecutor.execute {
+                try {
+                    prefs.edit().putLong("last_auto_check_ms", System.currentTimeMillis()).apply()
+                    val plan = BlockerEngine.getPlan(appCtx)
+                    val isLocked = plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L
+                    if (isLocked && plan != null && plan.freezeUpdatesWhileLocked) return@execute
+
+                    val installed = getInstalledPackageInfoFor(appCtx)
+                    val currentCode = getLongVersionCodeFor(installed)
+                    val releaseJson = fetchJsonOverHttpsStatic(LATEST_RELEASE_API) ?: return@execute
+                    val tagName = releaseJson.optString("tag_name", "").trim()
+                    val latestVer = tagName.removePrefix("v").removePrefix("V")
+                    val body = releaseJson.optString("body", "")
+                    val assets = releaseJson.optJSONArray("assets") ?: return@execute
+
+                    var apkUrl: String? = null
+                    var manifestUrl: String? = null
+                    for (i in 0 until assets.length()) {
+                        val a = assets.getJSONObject(i)
+                        val name = a.optString("name", "").lowercase(Locale.ROOT)
+                        val url = a.optString("browser_download_url", "")
+                        if (name.endsWith(".apk") && url.startsWith(EXPECTED_DOWNLOAD_PREFIX)) {
+                            apkUrl = url
+                        } else if (name == "manifest.json" && url.startsWith(EXPECTED_DOWNLOAD_PREFIX)) {
+                            manifestUrl = url
+                        }
+                    }
+                    if (apkUrl == null) return@execute
+
+                    var expectedSha: String? = extractSha256Static(body)
+                    var manifestCode: Long? = null
+                    if (manifestUrl != null) {
+                        val mJson = fetchJsonOverHttpsStatic(manifestUrl)
+                        if (mJson != null) {
+                            val sha = mJson.optString("sha256", "").trim().lowercase(Locale.ROOT)
+                            if (sha.matches(Regex("^[0-9a-f]{64}$"))) expectedSha = sha
+                            if (mJson.has("versionCode")) {
+                                manifestCode = mJson.optLong("versionCode", -1L).takeIf { it > 0L }
+                            }
+                        }
+                    }
+                    if (manifestCode == null || manifestCode <= currentCode) return@execute
+                    if (isLocked && expectedSha == null) return@execute
+
+                    val updatesDir = File(appCtx.cacheDir, "updates").apply { mkdirs() }
+                    val stagedFile = File(updatesDir, "focusbloom-ready-$manifestCode.apk")
+                    if (!stagedFile.exists() || !verifyApkStatic(appCtx, stagedFile, installed, expectedSha)) {
+                        val tempFile = File(updatesDir, "focusbloom-auto-tmp.apk")
+                        if (tempFile.exists()) tempFile.delete()
+                        if (!downloadQuietlyStatic(apkUrl, tempFile)) {
+                            tempFile.delete()
+                            return@execute
+                        }
+                        if (!verifyApkStatic(appCtx, tempFile, installed, expectedSha)) {
+                            tempFile.delete()
+                            return@execute
+                        }
+                        if (stagedFile.exists()) stagedFile.delete()
+                        tempFile.renameTo(stagedFile)
+                    }
+
+                    prefs.edit()
+                        .putString("ready_apk_path", stagedFile.absolutePath)
+                        .putLong("ready_version_code", manifestCode)
+                        .putString("ready_version_name", latestVer)
+                        .putString("ready_expected_sha256", expectedSha ?: "")
+                        .apply()
+
+                    // Re-check freeze & checksum policy right before silent commit in case user locked plan mid-download
+                    val freshPlan = BlockerEngine.getPlan(appCtx)
+                    val stillLocked = freshPlan != null && freshPlan.isLocked && freshPlan.remainingCommitmentMs > 0L
+                    if (stillLocked && freshPlan != null && freshPlan.freezeUpdatesWhileLocked) return@execute
+                    if (stillLocked && expectedSha == null) return@execute
+
+                    // In Device Owner mode, Android allows silent zero-tap commit!
+                    if (FocusBloomDeviceAdmin.isDeviceOwner(appCtx)) {
+                        BlockerEngine.grantSelfUpdateWindow(appCtx, 90_000L)
+                        commitPackageInstallerSilent(appCtx, stagedFile)
+                        return@execute
+                    }
+
+                    // Standard Android: post a crisp one-tap notification to launch the OS installer
+                    postUpdateReadyNotification(appCtx, latestVer)
+                } catch (_: Exception) {
+                } finally {
+                    autoUpdateInFlight = false
+                }
+            }
+        }
+
+        private fun getInstalledPackageInfoFor(ctx: Context): PackageInfo {
+            val pm = ctx.packageManager
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                @Suppress("DEPRECATION")
+                PackageManager.GET_SIGNATURES
+            }
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(ctx.packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(ctx.packageName, flags)
+            }
+        }
+
+        private fun getLongVersionCodeFor(info: PackageInfo): Long {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode
+            else @Suppress("DEPRECATION") info.versionCode.toLong()
+        }
+
+        private fun extractSha256Static(text: String): String? {
+            val regex = Regex("sha256\\s*[:=]\\s*([0-9a-fA-F]{64})", RegexOption.IGNORE_CASE)
+            return regex.find(text)?.groupValues?.getOrNull(1)?.lowercase(Locale.ROOT)
+        }
+
+        private fun fetchJsonOverHttpsStatic(urlStr: String): JSONObject? {
+            var currentUrl = urlStr
+            var hops = 0
+            while (hops <= 3) {
+                val url = URL(currentUrl)
+                if (url.protocol != "https") return null
+                val host = url.host.lowercase(Locale.ROOT)
+                if (host != "api.github.com" && !ALLOWED_REDIRECT_HOSTS.contains(host)) return null
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 10_000
+                    readTimeout = 15_000
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("User-Agent", "FocusBloom-Android-Updater")
+                }
+                try {
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        currentUrl = conn.getHeaderField("Location") ?: return null
+                        hops++
+                        continue
+                    }
+                    if (code != 200) return null
+                    return JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                } finally {
+                    conn.disconnect()
+                }
+            }
+            return null
+        }
+
+        private fun downloadQuietlyStatic(initialUrl: String, dest: File): Boolean {
+            var currentUrl = initialUrl
+            var hops = 0
+            while (hops <= 5) {
+                val parsed = URL(currentUrl)
+                if (parsed.protocol != "https" || !ALLOWED_REDIRECT_HOSTS.contains(parsed.host.lowercase(Locale.ROOT))) {
+                    return false
+                }
+                val conn = (parsed.openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 15_000
+                    readTimeout = 45_000
+                    setRequestProperty("User-Agent", "FocusBloom-Android-Updater")
+                }
+                try {
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        currentUrl = conn.getHeaderField("Location") ?: return false
+                        hops++
+                        continue
+                    }
+                    if (code != 200) return false
+                    conn.inputStream.use { input ->
+                        FileOutputStream(dest).use { out ->
+                            val buf = ByteArray(16_384)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n == -1) break
+                                out.write(buf, 0, n)
+                            }
+                        }
+                    }
+                    return true
+                } finally {
+                    conn.disconnect()
+                }
+            }
+            return false
+        }
+
+        private fun verifyApkStatic(
+            ctx: Context,
+            apkFile: File,
+            installed: PackageInfo,
+            expectedSha: String?
+        ): Boolean {
+            if (!apkFile.exists() || apkFile.length() < 100_000L) return false
+            if (expectedSha != null) {
+                val md = MessageDigest.getInstance("SHA-256")
+                FileInputStream(apkFile).use { input ->
+                    val buf = ByteArray(16_384)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n == -1) break
+                        md.update(buf, 0, n)
+                    }
+                }
+                val actual = md.digest().joinToString("") { "%02x".format(Locale.US, it) }
+                if (!actual.equals(expectedSha, ignoreCase = true)) return false
+            }
+            val pm = ctx.packageManager
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                @Suppress("DEPRECATION")
+                PackageManager.GET_SIGNATURES
+            }
+            val archive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+            } ?: return false
+            if (archive.packageName != ctx.packageName) return false
+            if (getLongVersionCodeFor(archive) <= getLongVersionCodeFor(installed)) return false
+
+            fun certsOf(info: PackageInfo): Set<String> {
+                val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val si = info.signingInfo ?: return emptySet()
+                    if (si.hasMultipleSigners()) si.apkContentsSigners else (si.signingCertificateHistory ?: si.apkContentsSigners)
+                } else {
+                    @Suppress("DEPRECATION")
+                    info.signatures
+                } ?: return emptySet()
+                return sigs.map { sig ->
+                    val md = MessageDigest.getInstance("SHA-256")
+                    md.digest(sig.toByteArray()).joinToString("") { "%02x".format(Locale.US, it) }
+                }.toSet()
+            }
+            val curCerts = certsOf(installed)
+            val newCerts = certsOf(archive)
+            return curCerts.isNotEmpty() && curCerts == newCerts
+        }
+
+        private fun commitPackageInstallerSilent(ctx: Context, apkFile: File) {
+            try {
+                val installer = ctx.packageManager.packageInstaller
+                val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                    setAppPackageName(ctx.packageName)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+                }
+                val sessionId = installer.createSession(params)
+                installer.openSession(sessionId).use { session ->
+                    FileInputStream(apkFile).use { input ->
+                        session.openWrite("focusbloom_auto_update.apk", 0, apkFile.length()).use { out ->
+                            input.copyTo(out)
+                            session.fsync(out)
+                        }
+                    }
+                    val intent = Intent(ctx, UpdateInstallReceiver::class.java).apply {
+                        action = UpdateInstallReceiver.ACTION_INSTALL_RESULT
+                    }
+                    val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                    } else {
+                        PendingIntent.FLAG_UPDATE_CURRENT
+                    }
+                    val pi = PendingIntent.getBroadcast(ctx, sessionId, intent, piFlags)
+                    session.commit(pi.intentSender)
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        private fun postUpdateReadyNotification(ctx: Context, versionName: String) {
+            try {
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager ?: return
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    nm.createNotificationChannel(
+                        android.app.NotificationChannel(
+                            AUTO_UPDATE_CHANNEL_ID,
+                            "App Updates",
+                            android.app.NotificationManager.IMPORTANCE_DEFAULT
+                        ).apply {
+                            description = "Notifies when a verified FocusBloom update is downloaded and ready to install."
+                        }
+                    )
+                }
+                val launch = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                } ?: return
+                val pi = PendingIntent.getActivity(
+                    ctx,
+                    AUTO_UPDATE_NOTIF_ID,
+                    launch,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val notif = androidx.core.app.NotificationCompat.Builder(ctx, AUTO_UPDATE_CHANNEL_ID)
+                    .setSmallIcon(com.focusbloom.app.R.drawable.ic_focus_shield)
+                    .setContentTitle("FocusBloom v$versionName ready")
+                    .setContentText("Verified update downloaded automatically. Tap to install.")
+                    .setAutoCancel(true)
+                    .setContentIntent(pi)
+                    .build()
+                nm.notify(AUTO_UPDATE_NOTIF_ID, notif)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private data class VerifiedReleaseCandidate(
@@ -72,6 +424,134 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
 
     override fun getName(): String = "AppUpdater"
 
+    override fun invalidate() {
+        try {
+            executor.shutdownNow()
+        } catch (_: Exception) {
+        }
+        super.invalidate()
+    }
+
+    @ReactMethod
+    fun setAutoUpdateEnabled(enabled: Boolean, promise: Promise) {
+        AppUpdaterModule.setAutoUpdateEnabled(reactContext, enabled)
+        if (enabled) {
+            checkAndPrepareAutoUpdateAsync(reactContext, force = true)
+        }
+        promise.resolve(true)
+    }
+
+    @ReactMethod
+    fun checkAutoUpdateBackground(promise: Promise) {
+        try {
+            checkAndPrepareAutoUpdateAsync(reactContext, force = false)
+            promise.resolve(true)
+        } catch (_: Exception) {
+            promise.resolve(false)
+        }
+    }
+
+    @ReactMethod
+    fun getAutoUpdateStatus(promise: Promise) {
+        try {
+            val prefs = reactContext.applicationContext.getSharedPreferences(AUTO_UPDATE_PREFS, Context.MODE_PRIVATE)
+            val installedCode = getLongVersionCodeCompat(getInstalledPackageInfo())
+            val readyPath = prefs.getString("ready_apk_path", null)
+            val readyCode = prefs.getLong("ready_version_code", 0L)
+            val readyName = prefs.getString("ready_version_name", "") ?: ""
+            val hasStaged = !readyPath.isNullOrBlank() && File(readyPath).exists() && readyCode > installedCode
+
+            val map = Arguments.createMap().apply {
+                putBoolean("autoUpdateEnabled", isAutoUpdateEnabled(reactContext))
+                putBoolean("hasReadyApk", hasStaged)
+                putString("readyVersionName", if (hasStaged) readyName else "")
+                putDouble("readyVersionCode", if (hasStaged) readyCode.toDouble() else 0.0)
+            }
+            promise.resolve(map)
+        } catch (e: Exception) {
+            promise.reject("AUTO_UPD_STATUS_ERR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun triggerAutoUpdateCheckAndInstall(promise: Promise) {
+        executor.execute {
+            try {
+                val plan = BlockerEngine.getPlan(reactContext)
+                val isLocked = plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L
+                if (isLocked && plan != null && plan.freezeUpdatesWhileLocked) {
+                    val res = Arguments.createMap().apply {
+                        putBoolean("prompted", false)
+                        putBoolean("needsInstallPermission", false)
+                        putString("readyVersionName", "")
+                    }
+                    promise.resolve(res)
+                    return@execute
+                }
+
+                val prefs = reactContext.applicationContext.getSharedPreferences(AUTO_UPDATE_PREFS, Context.MODE_PRIVATE)
+                val installed = getInstalledPackageInfo()
+                val installedCode = getLongVersionCodeCompat(installed)
+                val readyPath = prefs.getString("ready_apk_path", null)
+                val readyCode = prefs.getLong("ready_version_code", 0L)
+                val readyName = prefs.getString("ready_version_name", "") ?: ""
+                val readyExpectedSha = prefs.getString("ready_expected_sha256", null)?.takeIf { it.length == 64 }
+
+                if (!readyPath.isNullOrBlank() && readyCode > installedCode) {
+                    val file = File(readyPath)
+                    val checksumAllowed = !isLocked || readyExpectedSha != null
+                    if (checksumAllowed && file.exists() && verifyApkStatic(reactContext, file, installed, readyExpectedSha)) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                            !reactContext.packageManager.canRequestPackageInstalls()
+                        ) {
+                            val res = Arguments.createMap().apply {
+                                putBoolean("prompted", false)
+                                putBoolean("needsInstallPermission", true)
+                                putString("readyVersionName", readyName)
+                            }
+                            promise.resolve(res)
+                            return@execute
+                        }
+                        BlockerEngine.grantSelfUpdateWindow(reactContext, 90_000L)
+                        val apkUri = FileProvider.getUriForFile(
+                            reactContext,
+                            "${reactContext.packageName}.fileprovider",
+                            file
+                        )
+                        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(apkUri, "application/vnd.android.package-archive")
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        reactContext.startActivity(installIntent)
+                        val res = Arguments.createMap().apply {
+                            putBoolean("prompted", true)
+                            putBoolean("needsInstallPermission", false)
+                            putString("readyVersionName", readyName)
+                        }
+                        promise.resolve(res)
+                        return@execute
+                    }
+                }
+
+                // Otherwise trigger fresh background check & download
+                checkAndPrepareAutoUpdateAsync(reactContext, force = true)
+                val res = Arguments.createMap().apply {
+                    putBoolean("prompted", false)
+                    putBoolean("needsInstallPermission", false)
+                    putString("readyVersionName", "")
+                }
+                promise.resolve(res)
+            } catch (_: Exception) {
+                val res = Arguments.createMap().apply {
+                    putBoolean("prompted", false)
+                    putBoolean("needsInstallPermission", false)
+                    putString("readyVersionName", "")
+                }
+                promise.resolve(res)
+            }
+        }
+    }
+
     @ReactMethod
     fun addListener(eventName: String) {
         // Required for React Native NativeEventEmitter
@@ -87,7 +567,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         try {
             val info = getInstalledPackageInfo()
             val map = Arguments.createMap().apply {
-                putString("versionName", info.versionName ?: "2.0.0")
+                putString("versionName", info.versionName ?: "2.1.0")
                 putDouble("versionCode", getLongVersionCodeCompat(info).toDouble())
             }
             promise.resolve(map)
@@ -104,10 +584,26 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                 val plan = BlockerEngine.getPlan(reactContext)
                 val isLocked = plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L
                 val frozen = isLocked && plan != null && plan.freezeUpdatesWhileLocked
-                val checksumOk = !isLocked || candidate?.expectedSha256 != null
+                val candidateOk = candidate != null && (!isLocked || candidate.expectedSha256 != null)
 
-                // Only grant narrow self-update window when a valid, non-frozen, checksum-backed candidate exists
-                if (candidate != null && !frozen && checksumOk) {
+                var stagedOk = false
+                if (!candidateOk && !frozen) {
+                    val prefs = reactContext.applicationContext.getSharedPreferences(AUTO_UPDATE_PREFS, Context.MODE_PRIVATE)
+                    val readyPath = prefs.getString("ready_apk_path", null)
+                    val readyCode = prefs.getLong("ready_version_code", 0L)
+                    val readySha = prefs.getString("ready_expected_sha256", null)?.takeIf { it.length == 64 }
+                    val installed = getInstalledPackageInfo()
+                    if (!readyPath.isNullOrBlank() &&
+                        readyCode > getLongVersionCodeCompat(installed) &&
+                        (!isLocked || readySha != null)
+                    ) {
+                        val file = File(readyPath)
+                        stagedOk = file.exists() && verifyApkStatic(reactContext, file, installed, readySha)
+                    }
+                }
+
+                // Only grant narrow self-update window when a valid, non-frozen, checksum-backed update exists
+                if (!frozen && (candidateOk || stagedOk)) {
                     BlockerEngine.grantSelfUpdateWindow(reactContext, 90_000L)
                 }
                 val intent = Intent(
@@ -127,12 +623,17 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         executor.execute {
             try {
                 val installed = getInstalledPackageInfo()
-                val currentVersionName = installed.versionName ?: "2.0.0"
+                val currentVersionName = installed.versionName ?: "2.1.0"
                 val currentVersionCode = getLongVersionCodeCompat(installed)
 
                 val plan = BlockerEngine.getPlan(reactContext)
                 val isLocked = plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L
                 val frozen = isLocked && plan != null && plan.freezeUpdatesWhileLocked
+                val canInstall = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    reactContext.packageManager.canRequestPackageInstalls()
+                } else {
+                    true
+                }
 
                 val releaseJson = fetchJsonOverHttps(LATEST_RELEASE_API)
                     ?: run {
@@ -140,6 +641,12 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                             putBoolean("checked", false)
                             putBoolean("updateAvailable", false)
                             putString("currentVersion", currentVersionName)
+                            putString("latestVersion", currentVersionName)
+                            putDouble("apkSizeBytes", 0.0)
+                            putString("releaseNotes", "")
+                            putBoolean("hasChecksum", false)
+                            putBoolean("frozenByPlan", frozen)
+                            putBoolean("canInstallNow", canInstall)
                             putString("statusMessage", "Could not reach the update server right now. Try again when online.")
                         }
                         promise.resolve(res)
@@ -214,15 +721,8 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                     putDouble("apkSizeBytes", apkSize.toDouble())
                     putString("releaseNotes", cleanReleaseNotes(body))
                     putBoolean("hasChecksum", expectedSha256 != null)
-                    putBoolean("blockedByFreeze", frozen)
-                    putBoolean(
-                        "canInstallPackages",
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            reactContext.packageManager.canRequestPackageInstalls()
-                        } else {
-                            true
-                        }
-                    )
+                    putBoolean("frozenByPlan", frozen)
+                    putBoolean("canInstallNow", canInstall)
                     putString(
                         "statusMessage",
                         when {
@@ -237,6 +737,13 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                 val res = Arguments.createMap().apply {
                     putBoolean("checked", false)
                     putBoolean("updateAvailable", false)
+                    putString("currentVersion", "2.1.0")
+                    putString("latestVersion", "2.1.0")
+                    putDouble("apkSizeBytes", 0.0)
+                    putString("releaseNotes", "")
+                    putBoolean("hasChecksum", false)
+                    putBoolean("frozenByPlan", false)
+                    putBoolean("canInstallNow", false)
                     putString("statusMessage", "Unable to check for updates right now. Please try again later.")
                 }
                 promise.resolve(res)
@@ -430,7 +937,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                 instanceFollowRedirects = false
                 connectTimeout = 15_000
                 readTimeout = 30_000
-                setRequestProperty("User-Agent", "FocusBlossom-Android-Updater")
+                setRequestProperty("User-Agent", "FocusBloom-Android-Updater")
             }
 
             try {
@@ -486,7 +993,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                 connectTimeout = 10_000
                 readTimeout = 15_000
                 setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "FocusBlossom-Android-Updater")
+                setRequestProperty("User-Agent", "FocusBloom-Android-Updater")
             }
             try {
                 val code = conn.responseCode

@@ -40,10 +40,12 @@ class AppBlockerModule(private val reactContext: ReactApplicationContext) :
     companion object {
         private const val REQ_VPN_CONSENT = 4812
         private const val REQ_POST_NOTIF = 4813
+        private const val REQ_DEVICE_ADMIN = 4814
     }
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
     private var pendingVpnPromise: Promise? = null
+    private var pendingAdminPromise: Promise? = null
 
     private val activityListener: ActivityEventListener = object : BaseActivityEventListener() {
         override fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {
@@ -56,6 +58,11 @@ class AppBlockerModule(private val reactContext: ReactApplicationContext) :
                 } else {
                     p?.resolve(false)
                 }
+            } else if (requestCode == REQ_DEVICE_ADMIN) {
+                val p = pendingAdminPromise
+                pendingAdminPromise = null
+                val active = FocusBloomDeviceAdmin.isAdminActive(reactContext)
+                p?.resolve(active)
             }
         }
     }
@@ -66,6 +73,18 @@ class AppBlockerModule(private val reactContext: ReactApplicationContext) :
     }
 
     override fun getName(): String = "AppBlocker"
+
+    override fun invalidate() {
+        try {
+            reactContext.removeActivityEventListener(activityListener)
+        } catch (_: Exception) {
+        }
+        try {
+            bgExecutor.shutdownNow()
+        } catch (_: Exception) {
+        }
+        super.invalidate()
+    }
 
     // ─── Permissions & Shield Health ───────────────────────────────────
 
@@ -128,19 +147,62 @@ class AppBlockerModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod
     fun requestDeviceAdmin(promise: Promise) {
         try {
+            if (FocusBloomDeviceAdmin.isAdminActive(reactContext)) {
+                promise.resolve(true)
+                return
+            }
             val adminComponent = FocusBloomDeviceAdmin.componentName(reactContext)
             val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
                 putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
                 putExtra(
                     DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                    "Prevents impulsive uninstallation of FocusBloom while your commitment plan is locked."
+                    "Protects ONLY FocusBloom from impulsive uninstallation while your commitment plan is locked. Does not affect uninstalling other apps."
                 )
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            reactContext.startActivity(intent)
-            promise.resolve(true)
+            val activity = currentActivity
+            if (activity != null) {
+                pendingAdminPromise?.resolve(false)
+                pendingAdminPromise = promise
+                activity.startActivityForResult(intent, REQ_DEVICE_ADMIN)
+            } else {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                reactContext.startActivity(intent)
+                promise.resolve(false)
+            }
+        } catch (_: Exception) {
+            pendingAdminPromise = null
+            // Fallback to Device Admin apps list inside Android Security Settings
+            openSettingsIntent(Intent(Settings.ACTION_SECURITY_SETTINGS), promise)
+        }
+    }
+
+    @ReactMethod
+    fun deactivateDeviceAdmin(promise: Promise) {
+        try {
+            if (BlockerEngine.isPlanActivelyLocked(reactContext)) {
+                val res = Arguments.createMap().apply {
+                    putBoolean("success", false)
+                    putString("message", "Uninstall Guard stays locked until your active commitment finishes.")
+                }
+                promise.resolve(res)
+                return
+            }
+            val dpm = reactContext.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+            val admin = FocusBloomDeviceAdmin.componentName(reactContext)
+            if (dpm.isAdminActive(admin)) {
+                dpm.removeActiveAdmin(admin)
+            }
+            val res = Arguments.createMap().apply {
+                putBoolean("success", true)
+                putString("message", "Uninstall Guard disabled. You can now uninstall FocusBloom normally.")
+            }
+            promise.resolve(res)
         } catch (e: Exception) {
-            promise.resolve(false)
+            val res = Arguments.createMap().apply {
+                putBoolean("success", false)
+                putString("message", e.message ?: "Could not disable Uninstall Guard.")
+            }
+            promise.resolve(res)
         }
     }
 
@@ -219,6 +281,38 @@ class AppBlockerModule(private val reactContext: ReactApplicationContext) :
             putString("message", msg)
         }
         promise.resolve(res)
+    }
+
+    @ReactMethod
+    fun syncOnlineSocialDomains(promise: Promise) {
+        bgExecutor.execute {
+            val (ok, msg) = SocialDomainSyncManager.syncNowBlocking(reactContext)
+            val status = SocialDomainSyncManager.getStatus(reactContext)
+            val res = Arguments.createMap().apply {
+                putBoolean("success", ok)
+                putString("message", msg)
+                putInt("domainCount", status.domainCount)
+                putDouble("lastSyncUtcMs", status.lastSyncUtcMs.toDouble())
+                putString("sourceName", status.sourceName)
+                putBoolean("enabled", status.enabled)
+            }
+            promise.resolve(res)
+        }
+    }
+
+    @ReactMethod
+    fun setOnlineSocialSyncEnabled(enabled: Boolean, promise: Promise) {
+        if (!enabled && BlockerEngine.isPlanActivelyLocked(reactContext) &&
+            BlockerEngine.getPlan(reactContext)?.blockAllSocial == true
+        ) {
+            promise.resolve(false)
+            return
+        }
+        SocialDomainSyncManager.setEnabled(reactContext, enabled)
+        if (enabled) {
+            SocialDomainSyncManager.syncIfStaleAsync(reactContext)
+        }
+        promise.resolve(true)
     }
 
     // ─── Plan Commitment, Hydration, Focus Session & XP ────────────────
@@ -303,8 +397,13 @@ class AppBlockerModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun startFocusSession(durationMinutes: Int, strict: Boolean, promise: Promise) {
+        startFocusSessionSeconds(durationMinutes * 60, strict, promise)
+    }
+
+    @ReactMethod
+    fun startFocusSessionSeconds(durationSeconds: Int, strict: Boolean, promise: Promise) {
         try {
-            val session = BlockerEngine.startFocusSession(reactContext, durationMinutes, strict)
+            val session = BlockerEngine.startFocusSessionSeconds(reactContext, durationSeconds, strict)
             ProtectionWatchdogService.ensureRunning(reactContext)
             FocusBloomNotificationListener.sweepBlockedNow(reactContext)
             val res = Arguments.createMap().apply {
@@ -331,6 +430,12 @@ class AppBlockerModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod
     fun awardHabitXp(habitId: String, habitName: String, promise: Promise) {
         val awarded = BlockerEngine.awardHabitXp(reactContext, habitId, habitName)
+        promise.resolve(awarded)
+    }
+
+    @ReactMethod
+    fun claimDailyQuest(questId: String, label: String, amount: Int, promise: Promise) {
+        val awarded = BlockerEngine.claimDailyQuestXp(reactContext, questId, label, amount)
         promise.resolve(awarded)
     }
 

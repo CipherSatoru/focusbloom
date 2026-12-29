@@ -51,6 +51,7 @@ class AppBlockerService : AccessibilityService() {
             "com.google.android.packageinstaller",
             "com.android.vending",
             "com.android.systemui",
+            "com.android.vpndialogs",
             "com.samsung.android.lool",
             "com.samsung.android.sm",
             "com.miui.securitycenter",
@@ -101,6 +102,11 @@ class AppBlockerService : AccessibilityService() {
     private val quotaTickRunnable = object : Runnable {
         override fun run() {
             try {
+                if (BlockerEngine.isPlanActivelyLocked(this@AppBlockerService) &&
+                    !ProtectionWatchdogService.isRunning
+                ) {
+                    ProtectionWatchdogService.ensureRunning(this@AppBlockerService)
+                }
                 tickVisibleWindowsIfInteractive()
             } catch (_: Exception) {
             }
@@ -133,6 +139,10 @@ class AppBlockerService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: return
         val className = event.className?.toString() ?: ""
         val type = event.eventType
+
+        if (pkg != "com.android.settings") {
+            lastSettingsFocusAppElapsedMs = 0L
+        }
 
         if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
             val now = SystemClock.elapsedRealtime()
@@ -355,24 +365,101 @@ class AppBlockerService : AccessibilityService() {
         }
     }
 
-    // ─── Hardened Tamper Guard (SubSettings + Scrolled App Info + FGS Manager) ─
+    // ─── Surgical Tamper Guard (FocusBloom-ONLY + Active Toggle Screens) ─
+
+    private fun isFocusBloomDetailHeader(root: AccessibilityNodeInfo?): Boolean {
+        root ?: return false
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 100) {
+            val node = queue.removeFirst()
+            visited++
+            val vid = node.viewIdResourceName?.lowercase(Locale.ROOT) ?: ""
+            val txt = node.text?.toString()?.trim()?.lowercase(Locale.ROOT) ?: ""
+            if ((vid.contains("entity_header_title") ||
+                    vid.contains("action_bar_title") ||
+                    vid.contains("collapsing_toolbar") ||
+                    vid.contains("app_name")) && txt.isNotEmpty()
+            ) {
+                if (FOCUS_APP_TOKENS.any { txt.contains(it) }) {
+                    return true
+                }
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return false
+    }
+
+    private fun hasOtherAppDetailHeader(root: AccessibilityNodeInfo?): Boolean {
+        root ?: return false
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        var sawOtherApp = false
+        while (queue.isNotEmpty() && visited < 100) {
+            val node = queue.removeFirst()
+            visited++
+            val vid = node.viewIdResourceName?.lowercase(Locale.ROOT) ?: ""
+            val txt = node.text?.toString()?.trim()?.lowercase(Locale.ROOT) ?: ""
+            if ((vid.contains("entity_header_title") || vid.contains("app_name")) && txt.isNotEmpty()) {
+                if (FOCUS_APP_TOKENS.any { txt.contains(it) }) {
+                    return false
+                }
+                sawOtherApp = true
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return sawOtherApp
+    }
 
     private fun checkTamperScreen(pkg: String, className: String): Boolean {
         val plan = BlockerEngine.getPlan(this) ?: return false
-        if (!plan.isLocked || plan.remainingCommitmentMs <= 0L) return false
+        if (!plan.isLocked || plan.remainingCommitmentMs <= 0L) {
+            lastSettingsFocusAppElapsedMs = 0L
+            return false
+        }
+
+        // Self-heal watchdog immediately if stopped from Active Apps while locked
+        if (!ProtectionWatchdogService.isRunning) {
+            ProtectionWatchdogService.ensureRunning(this)
+        }
 
         val root = rootInActiveWindow
-        val snapshotText = collectWindowTextAndIds(root, maxNodes = 250)
+        val snapshotText = collectWindowTextAndIds(root, maxNodes = 220)
         val lowerText = snapshotText.lowercase(Locale.ROOT)
         val lowerClass = className.lowercase(Locale.ROOT)
         val mentionsFocusApp = FOCUS_APP_TOKENS.any { lowerText.contains(it) }
         val nowElapsed = SystemClock.elapsedRealtime()
+        val isSettingsApp = pkg == "com.android.settings"
 
-        // Track sticky FocusBloom presence inside Settings/AppInfo so scrolling down stays guarded!
-        if ((pkg == "com.android.settings" || pkg.contains("securitycenter") || pkg.contains("safecenter")) && mentionsFocusApp) {
+        val isFocusHeader = isFocusBloomDetailHeader(root)
+        val isOtherHeader = !isFocusHeader && hasOtherAppDetailHeader(root)
+
+        // Clear scrolled FocusBloom App Info context immediately when leaving Settings
+        // or when opening ANY other app's App Info!
+        if (!isSettingsApp || isOtherHeader) {
+            lastSettingsFocusAppElapsedMs = 0L
+        } else if (isFocusHeader ||
+            (mentionsFocusApp && (lowerText.contains("force stop") ||
+                lowerText.contains("uninstall") ||
+                lowerText.contains("use focusbloom shield") ||
+                lowerText.contains("use focus blossom shield") ||
+                lowerText.contains("deactivate this device admin") ||
+                lowerText.contains("display over other apps") ||
+                lowerText.contains("usage access") ||
+                lowerText.contains("notification access")))
+        ) {
             lastSettingsFocusAppElapsedMs = nowElapsed
         }
-        val stickyFocusContext = (nowElapsed - lastSettingsFocusAppElapsedMs) < STICKY_SETTINGS_WINDOW_MS
+        // Only valid inside com.android.settings while scrolling FocusBloom's own detail screen
+        val stickyOwnSettingsPage = isSettingsApp &&
+            !isOtherHeader &&
+            (nowElapsed - lastSettingsFocusAppElapsedMs) < STICKY_SETTINGS_WINDOW_MS
 
         // Allow narrow 90-second self-update window strictly for verified FocusBloom update / unknown-apps toggle
         if (BlockerEngine.isSelfUpdateWindowActive(this)) {
@@ -385,20 +472,23 @@ class AppBlockerService : AccessibilityService() {
             val isPackageInstallerUpgrade = (pkg == "com.android.packageinstaller" || pkg == "com.google.android.packageinstaller") &&
                 mentionsFocusApp && !hasDangerousAction
 
-            if ((isUnknownSources && (mentionsFocusApp || stickyFocusContext) && !hasDangerousAction) || isPackageInstallerUpgrade) {
+            if ((isUnknownSources && (mentionsFocusApp || stickyOwnSettingsPage) && !hasDangerousAction) || isPackageInstallerUpgrade) {
                 return false
             }
         }
 
-        // CRITICAL (B1 / B3): For com.android.systemui, NEVER trigger on normal Notification Shade!
-        // Only trigger on Android 13+ FGS Manager / Active Apps stop dialog targeting FocusBloom.
+        // 1. SystemUI: ONLY block Android 13+ Active Apps / FGS Manager targeting FocusBloom
+        //    (NEVER block normal Notification Shade or stopping unrelated apps!)
         if (pkg == "com.android.systemui") {
-            val isFgsDialog = lowerClass.contains("fgsmanager") ||
+            val isFgsDialog = (lowerClass.contains("fgsmanager") ||
                 lowerText.contains("fgs_manager") ||
                 lowerText.contains("fgs_dialog") ||
-                (mentionsFocusApp && (lowerText.contains("active apps") ||
-                    (lowerText.contains("running") && lowerText.contains("stop"))))
+                lowerText.contains("active apps") ||
+                (lowerText.contains("stop") && (lowerText.contains("running") ||
+                    lowerText.contains("active") ||
+                    lowerText.contains("background")))) && mentionsFocusApp
             if (isFgsDialog) {
+                lastSettingsFocusAppElapsedMs = 0L
                 BlockerEngine.recordTamperEvent(this, "systemui_fgs_tamper", "$pkg/$className")
                 performGlobalAction(GLOBAL_ACTION_BACK)
                 ejectAndShowOverlay(
@@ -412,62 +502,131 @@ class AppBlockerService : AccessibilityService() {
             return false
         }
 
+        // 1b. Android VPN dialogs (disconnect / override FocusBloom DNS shield)
+        if (pkg == "com.android.vpndialogs") {
+            if (plan.networkDnsShieldEnabled &&
+                (mentionsFocusApp || lowerText.contains("disconnect") || lowerText.contains("vpn"))
+            ) {
+                lastSettingsFocusAppElapsedMs = 0L
+                BlockerEngine.recordTamperEvent(this, "vpn_dialog_tamper", "$pkg/$className")
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                ejectAndShowOverlay(
+                    title = "Domain Shield is locked",
+                    message = "Disconnecting FocusBloom Network Shield is blocked until your plan ends.",
+                    badge = "Tamper Guard",
+                    isTamper = true
+                )
+                return true
+            }
+            return false
+        }
+
+        // 2. PackageInstaller / Play Store: ONLY block if uninstalling FocusBloom itself!
+        //    Uninstalling ANY OTHER app is 100% allowed!
+        if (pkg.contains("packageinstaller") || pkg == "com.android.vending") {
+            if (mentionsFocusApp && (lowerClass.contains("uninstall") || DANGEROUS_UNINSTALL_KEYWORDS.any { lowerText.contains(it) })) {
+                lastSettingsFocusAppElapsedMs = 0L
+                BlockerEngine.recordTamperEvent(this, "uninstall_tamper", "$pkg/$className")
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                ejectAndShowOverlay(
+                    title = "Uninstall is locked",
+                    message = "FocusBloom cannot be uninstalled until your locked commitment ends.",
+                    badge = "Uninstall Guard",
+                    isTamper = true
+                )
+                return true
+            }
+            return false
+        }
+
+        // 3. PermissionController / OEM Security Centers: ONLY block when directly targeting FocusBloom!
+        if (pkg.contains("permissioncontroller") || pkg.contains("securitycenter") ||
+            pkg.contains("safecenter") || pkg.contains("systemmanager")
+        ) {
+            if (mentionsFocusApp && (DANGEROUS_UNINSTALL_KEYWORDS.any { lowerText.contains(it) } ||
+                    lowerText.contains("accessibility") || lowerText.contains("device admin"))
+            ) {
+                lastSettingsFocusAppElapsedMs = 0L
+                BlockerEngine.recordTamperEvent(this, "oem_security_tamper", "$pkg/$className")
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                ejectAndShowOverlay(
+                    title = "Protection is locked",
+                    message = "FocusBloom permissions cannot be revoked while your plan is locked.",
+                    badge = "Tamper Guard",
+                    isTamper = true
+                )
+                return true
+            }
+            return false
+        }
+
+        // 4. Android Settings: Precision guard ONLY for:
+        //    (a) Exact Date & Time toggle screen (not the top-level System menu)
+        //    (b) Exact USB Debugging screen (not the top-level System menu)
+        //    (c) FocusBloom's own App Info / Accessibility / Device Admin / Special App Access / VPN pages
         var tamperReason: String? = null
-        val isSettingsApp = pkg == "com.android.settings"
+        if (isSettingsApp) {
+            val isAllAppsList = lowerText.contains("search apps") ||
+                lowerText.contains("recently opened apps") ||
+                (lowerText.contains("see all") && lowerText.contains("apps"))
 
-        // 1. Class name + Android 10–15 SubSettings fragment header/viewId detection
-        when {
-            lowerClass.contains("datetimesettings") || lowerClass.contains("zonepicker") ||
-                (isSettingsApp && (lowerText.contains("set time automatically") ||
+            val isAccessibilityStopDialog = (lowerText.contains("stop focusbloom") ||
+                lowerText.contains("stop focus blossom") ||
+                (mentionsFocusApp && ((lowerText.contains("stop") && lowerText.contains("service")) ||
+                    lowerText.contains("turn off") ||
+                    lowerText.contains("use focusbloom shield") ||
+                    lowerText.contains("use focus blossom shield"))))
+
+            val isSpecialAccessRevoke = !isAllAppsList && !isOtherHeader &&
+                (isFocusHeader || mentionsFocusApp || stickyOwnSettingsPage) &&
+                (lowerClass.contains("appdrawoverlay") ||
+                    lowerClass.contains("usagestats") ||
+                    lowerClass.contains("notificationaccess") ||
+                    lowerText.contains("allow display over other apps") ||
+                    lowerText.contains("display over other apps") ||
+                    lowerText.contains("permit usage access") ||
+                    lowerText.contains("allow notification access"))
+
+            when {
+                lowerClass.contains("datetimesettings") || lowerClass.contains("zonepicker") ||
+                    lowerText.contains("set time automatically") ||
                     lowerText.contains("set time zone automatically") ||
-                    lowerText.contains("automatic date & time") ||
-                    lowerText.contains("date_time_settings") ||
-                    lowerText.contains("date & time"))) ->
-                tamperReason = "Date & Time settings are locked during your commitment."
+                    lowerText.contains("use network-provided time") ->
+                    tamperReason = "Date & Time toggles are locked during your commitment."
 
-            lowerClass.contains("developmentsettings") || lowerClass.contains("usbdebugging") ||
-                (isSettingsApp && (lowerText.contains("usb debugging") ||
+                lowerClass.contains("developmentsettings") || lowerClass.contains("usbdebugging") ||
+                    lowerText.contains("usb debugging") ||
                     lowerText.contains("wireless debugging") ||
-                    lowerText.contains("developer options") ||
-                    lowerText.contains("enable_adb"))) ->
-                tamperReason = "Developer Options are locked during your commitment."
+                    lowerText.contains("enable_adb") ->
+                    tamperReason = "USB Debugging is locked during your commitment."
 
-            lowerClass.contains("localelisteditor") || lowerClass.contains("localesettings") ||
-                (isSettingsApp && (lowerText.contains("add a language") ||
-                    lowerText.contains("system languages") ||
-                    lowerText.contains("app languages"))) ->
-                tamperReason = "System language settings are locked during your strict commitment."
+                plan.networkDnsShieldEnabled && (lowerClass.contains("vpnsettings") ||
+                    (lowerText.contains("vpn") && mentionsFocusApp) ||
+                    lowerText.contains("private dns provider hostname")) ->
+                    tamperReason = "VPN & Private DNS toggles are locked while Domain Shield is active."
 
-            plan.networkDnsShieldEnabled && (lowerClass.contains("vpnsettings") ||
-                (isSettingsApp && (lowerText.contains("private dns") ||
-                    lowerText.contains("vpn_settings") ||
-                    (lowerText.contains("vpn") && (lowerText.contains("focusbloom") || lowerText.contains("focus blossom")))))) ->
-                tamperReason = "VPN and Private DNS settings are locked while Network Domain Shield is active."
+                isAccessibilityStopDialog ->
+                    tamperReason = "FocusBloom Protection cannot be turned off until your plan finishes."
 
-            (lowerClass.contains("deviceadmin") || lowerClass.contains("accessibility") ||
-                lowerClass.contains("usageaccess") || lowerClass.contains("overlay") ||
-                lowerClass.contains("notificationaccess") || lowerClass.contains("installedappdetails") ||
-                lowerClass.contains("appinfo") || lowerClass.contains("uninstaller") ||
-                lowerClass.contains("applicationdetails")) && (mentionsFocusApp || stickyFocusContext) ->
-                tamperReason = "FocusBloom settings and uninstall controls are locked until your plan ends."
+                isSpecialAccessRevoke ->
+                    tamperReason = "FocusBloom special permissions cannot be revoked while your plan is locked."
 
-            pkg == "com.android.vending" && mentionsFocusApp && DANGEROUS_UNINSTALL_KEYWORDS.any { lowerText.contains(it) } ->
-                tamperReason = "Uninstalling FocusBloom is locked until your commitment finishes."
-
-            (pkg.contains("packageinstaller") || pkg.contains("securitycenter") || pkg.contains("safecenter") ||
-                pkg.contains("systemmanager") || pkg.contains("permissioncontroller")) &&
-                (mentionsFocusApp || stickyFocusContext) ->
-                tamperReason = "FocusBloom protection settings are locked until your plan finishes."
-
-            // Scrolled App Info screen inside com.android.settings (stickyFocusContext stays true for 15s!)
-            isSettingsApp && (mentionsFocusApp || stickyFocusContext) &&
-                (DANGEROUS_UNINSTALL_KEYWORDS.any { lowerText.contains(it) } ||
-                    lowerText.contains("entity_header") ||
-                    (lowerText.contains("use focusbloom shield") || lowerText.contains("use focus blossom shield"))) ->
-                tamperReason = "FocusBloom settings are locked until your strict commitment finishes."
+                // FocusBloom's own App Info / Device Admin / Accessibility detail page (NEVER the All Apps list!)
+                !isAllAppsList && !isOtherHeader && (isFocusHeader || stickyOwnSettingsPage ||
+                    (mentionsFocusApp && (lowerClass.contains("deviceadmin") ||
+                        lowerClass.contains("accessibility") ||
+                        lowerClass.contains("installedappdetails") ||
+                        lowerText.contains("deactivate this device admin")))) &&
+                    (DANGEROUS_UNINSTALL_KEYWORDS.any { lowerText.contains(it) } ||
+                        lowerText.contains("device admin") ||
+                        lowerClass.contains("deviceadmin") ||
+                        lowerClass.contains("accessibility")) ->
+                    tamperReason = "FocusBloom settings and uninstall controls are locked until your plan finishes."
+            }
         }
 
         if (tamperReason != null) {
+            lastSettingsFocusAppElapsedMs = 0L
             BlockerEngine.recordTamperEvent(this, "settings_tamper", "$pkg/$className")
             performGlobalAction(GLOBAL_ACTION_BACK)
             ejectAndShowOverlay(
@@ -573,6 +732,11 @@ class AppBlockerService : AccessibilityService() {
         return false
     }
 
+    /**
+     * Strictly inspect ONLY browser URL/address bars and Custom Tab URL headers.
+     * NEVER scans arbitrary TextViews on the New Tab Page, bookmarks, or Google Search results
+     * so studying in Chrome/Brave/Firefox works seamlessly while blocked social domains are caught.
+     */
     private fun inspectNodeForBlockedDomain(
         root: AccessibilityNodeInfo?,
         blockedDomains: Set<String>
@@ -581,39 +745,54 @@ class AppBlockerService : AccessibilityService() {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
-        val maxNodes = 120
+        val maxNodes = 90
 
         while (queue.isNotEmpty() && visited < maxNodes) {
             val node = queue.removeFirst()
             visited++
 
             val viewId = node.viewIdResourceName?.substringAfterLast('/') ?: ""
+            val lowerId = viewId.lowercase(Locale.ROOT)
             val cls = node.className?.toString() ?: ""
-            val text = node.text?.toString()
+            val text = node.text?.toString()?.trim()
 
-            val isUrlCandidate = KNOWN_URL_BAR_IDS.contains(viewId) ||
-                viewId.contains("url", ignoreCase = true) ||
-                viewId.contains("address", ignoreCase = true) ||
-                cls.endsWith("EditText") ||
-                (cls.endsWith("TextView") && !text.isNullOrBlank() && text.contains('.') && !text.contains(' '))
+            val isStrictUrlBar = KNOWN_URL_BAR_IDS.contains(viewId) ||
+                lowerId == "url" ||
+                lowerId.contains("url_bar") ||
+                lowerId.contains("location_bar") ||
+                lowerId.contains("addressbar") ||
+                lowerId.contains("address_bar") ||
+                lowerId.contains("omnibox") ||
+                lowerId.contains("url_field") ||
+                lowerId.contains("custom_tab_url") ||
+                lowerId == "toolbar_subtitle"
 
-            if (isUrlCandidate && !text.isNullOrBlank()) {
-                val extractedHost = SocialCatalog.extractHostFromUrlBarText(text)
-                if (extractedHost != null) {
-                    val matched = SocialCatalog.matchesBlockedDomain(extractedHost, blockedDomains)
-                    if (matched != null) return matched
+            if (isStrictUrlBar && !text.isNullOrBlank()) {
+                // Skip empty / chrome internal pages / search hints
+                if (!text.startsWith("Search", ignoreCase = true) &&
+                    !text.startsWith("chrome://", ignoreCase = true) &&
+                    !text.startsWith("about:", ignoreCase = true)
+                ) {
+                    val extractedHost = SocialCatalog.extractHostFromUrlBarText(text)
+                    if (extractedHost != null && !SocialCatalog.isEducationalAllowedHost(extractedHost)) {
+                        val matched = SocialCatalog.matchesBlockedDomain(extractedHost, blockedDomains)
+                        if (matched != null) return matched
+                    }
                 }
             }
 
+            // For in-app WebViews / Custom Tabs outside main browsers, check WebView URL metadata
+            // without descending into webpage DOM children (which would waste the 90-node budget)
             if (cls.contains("WebView")) {
-                val desc = node.contentDescription?.toString()
-                if (!desc.isNullOrBlank()) {
+                val desc = node.contentDescription?.toString()?.trim()
+                if (!desc.isNullOrBlank() && (desc.startsWith("http://") || desc.startsWith("https://"))) {
                     val host = SocialCatalog.extractHostFromUrlBarText(desc)
-                    if (host != null) {
+                    if (host != null && !SocialCatalog.isEducationalAllowedHost(host)) {
                         val matched = SocialCatalog.matchesBlockedDomain(host, blockedDomains)
                         if (matched != null) return matched
                     }
                 }
+                continue
             }
 
             val count = node.childCount

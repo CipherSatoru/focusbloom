@@ -318,6 +318,24 @@ object StudentAlarmEngine {
 
     // ─── Study Presence Check-In ("Stay Awake Captcha Ping") ───────────
 
+    fun getStudyPingStatusJson(context: Context): String {
+        synchronized(lock) {
+            val prefs = getPrefs(context)
+            val interval = prefs.getInt("study_ping_interval_min", 0)
+            val state = getRingingStateLocked(prefs)
+            val isPingActive = state != null && state.kind == "study_ping"
+            val obj = JSONObject().apply {
+                put("enabled", interval > 0)
+                put("intervalMinutes", if (interval > 0) interval else 15)
+                put("activeChallengeCode", if (isPingActive) state?.captchaCode ?: "" else "")
+                put("challengePending", isPingActive)
+                put("challengeDeadlineMs", if (isPingActive) state?.graceEndElapsedMs ?: 0L else 0L)
+                put("missedCount", prefs.getInt("study_ping_missed_count", 0))
+            }
+            return obj.toString()
+        }
+    }
+
     fun configureStudyPing(context: Context, intervalMinutes: Int): Boolean {
         // Read BlockerEngine BEFORE acquiring StudentAlarmEngine.lock (no deadlock!)
         val activeFocus = BlockerEngine.getActiveFocusSession(context)

@@ -114,6 +114,7 @@ const withFocusBloomNative = (config) => {
       'tools:ignore': 'QueryAllPackagesPermission',
     });
     ensureUsesPermission(manifest, 'android.permission.INTERNET');
+    ensureUsesPermission(manifest, 'android.permission.ACCESS_NETWORK_STATE');
     ensureUsesPermission(manifest, 'android.permission.VIBRATE');
 
     // <queries> for installed launcher apps & dynamic browser enumeration

@@ -1,142 +1,182 @@
-import { Platform } from 'react-native';
+export type ThemeMode = 'system' | 'light' | 'dark';
 
-/**
- * Focus Blossom — Warm Botanical / Editorial Design System
- *
- * WCAG AA verified across both Light (warm linen paper) and Dark (deep forest slate) themes.
- * Zero purple/blue SaaS gradients, zero glassmorphism, platform-correct serif & monospace fonts.
- */
-
-export interface ColorPalette {
+export interface ThemeColors {
   background: string;
   surface: string;
   surfaceAlt: string;
+  surfaceElevated: string;
   border: string;
   borderStrong: string;
   textPrimary: string;
   textSecondary: string;
   textMuted: string;
   primary: string;
-  primaryText: string;
   primarySoft: string;
-  primaryOnFill: string;
-  ochre: string;
-  ochreText: string;
-  ochreSoft: string;
+  primaryText: string;
+  accent: string;
+  accentSoft: string;
+  accentText: string;
   danger: string;
-  dangerText: string;
   dangerSoft: string;
+  dangerText: string;
   success: string;
   successSoft: string;
+  successText: string;
+  warning: string;
+  warningSoft: string;
+  warningText: string;
+  onPrimary: string;
+  primaryOnFill: string;
+  onDanger: string;
+  scrim: string;
 }
 
-export const lightColors: ColorPalette = {
-  background: '#F8F4E9',
-  surface: '#FFFFFF',
-  surfaceAlt: '#EFE9DA',
-  border: '#DCD2BF',
-  borderStrong: '#A99E8A',
-  textPrimary: '#1E211E',
-  textSecondary: '#555952',
-  textMuted: '#686B62', // ~4.9:1 on #F8F4E9 cream (WCAG AA compliant)
-  primary: '#244B36',
-  primaryText: '#244B36',
-  primarySoft: '#E6EFE9',
-  primaryOnFill: '#F8F4E9',
-  ochre: '#B8844E',
-  ochreText: '#845828', // >5.6:1 on light surfaces
-  ochreSoft: '#F4EBD9',
-  danger: '#A64234',
-  dangerText: '#A64234',
-  dangerSoft: '#F8E8E5',
-  success: '#2D6A45',
-  successSoft: '#E6F2EA',
+export type ColorPalette = ThemeColors;
+
+export const lightColors: ThemeColors = {
+  background: '#FFFFFF',
+  surface: '#F0F4F9',
+  surfaceAlt: '#E9EEF6',
+  surfaceElevated: '#FFFFFF',
+  border: '#E1E3E1',
+  borderStrong: '#C4C7C5',
+  textPrimary: '#1F1F1F',
+  textSecondary: '#444746',
+  textMuted: '#5C605E',
+  primary: '#1A73E8',
+  primarySoft: '#D3E3FD',
+  primaryText: '#0B57D0',
+  accent: '#8A5314',
+  accentSoft: '#F8ECDD',
+  accentText: '#6E400C',
+  danger: '#B3261E',
+  dangerSoft: '#FCE8E6',
+  dangerText: '#B3261E',
+  success: '#146C2E',
+  successSoft: '#E6F4EA',
+  successText: '#137333',
+  warning: '#B06000',
+  warningSoft: '#FEF7E0',
+  warningText: '#8C4D00',
+  onPrimary: '#FFFFFF',
+  primaryOnFill: '#FFFFFF',
+  onDanger: '#FFFFFF',
+  scrim: 'rgba(19, 19, 20, 0.45)',
 };
 
-export const darkColors: ColorPalette = {
-  background: '#181917',
-  surface: '#222420',
-  surfaceAlt: '#2B2E29',
-  border: '#373B34',
-  borderStrong: '#555B51',
-  textPrimary: '#EDEAE2',
-  textSecondary: '#B5B3AA',
-  textMuted: '#929189', // >4.8:1 on #222420
-  primary: '#2E6346', // >6.3:1 with #F8F4E9 button text
-  primaryText: '#74BA91', // >6.8:1 on #222420
-  primarySoft: '#1F3327',
-  primaryOnFill: '#F8F4E9',
-  ochre: '#D19F66',
-  ochreText: '#E0B47E', // >7.0:1 on #222420
-  ochreSoft: '#332A1E',
-  danger: '#B84B3C',
-  dangerText: '#E58879', // >5.2:1 on #222420 and #38211E
-  dangerSoft: '#38211E',
-  success: '#6EB88D',
-  successSoft: '#1F3327',
+export const darkColors: ThemeColors = {
+  background: '#131314',
+  surface: '#1E1F20',
+  surfaceAlt: '#282A2C',
+  surfaceElevated: '#242527',
+  border: '#333537',
+  borderStrong: '#444746',
+  textPrimary: '#E3E3E3',
+  textSecondary: '#C4C7C5',
+  textMuted: '#8E918F',
+  primary: '#8AB4F8',
+  primarySoft: '#1D2C44',
+  primaryText: '#A8C7FA',
+  accent: '#E5B567',
+  accentSoft: '#332512',
+  accentText: '#F2CE8A',
+  danger: '#F28B82',
+  dangerSoft: '#3C1E1E',
+  dangerText: '#F6AEA9',
+  success: '#81C995',
+  successSoft: '#143020',
+  successText: '#A8DAB5',
+  warning: '#FDD663',
+  warningSoft: '#352B11',
+  warningText: '#FDE293',
+  onPrimary: '#041E49',
+  primaryOnFill: '#041E49',
+  onDanger: '#3B0907',
+  scrim: 'rgba(0, 0, 0, 0.65)',
 };
-
-const serifFont = Platform.select({
-  android: 'serif',
-  ios: 'Georgia',
-  default: 'Georgia',
-});
-
-const sansFont = Platform.select({
-  android: 'sans-serif',
-  ios: 'System',
-  default: 'System',
-});
-
-const monoFont = Platform.select({
-  android: 'monospace',
-  ios: 'Menlo',
-  default: 'monospace',
-});
 
 export const typography = {
   display: {
-    fontFamily: serifFont,
-    fontWeight: '700' as const,
+    fontFamily: 'sans-serif-light',
+    fontWeight: '400' as const,
+    fontSize: 30,
+    lineHeight: 36,
+    letterSpacing: -0.5,
+  },
+  title: {
+    fontFamily: 'sans-serif-medium',
+    fontWeight: '600' as const,
+    fontSize: 22,
+    lineHeight: 28,
+    letterSpacing: -0.2,
   },
   heading: {
-    fontFamily: serifFont,
-    fontWeight: '700' as const,
+    fontFamily: 'sans-serif-medium',
+    fontWeight: '600' as const,
+    fontSize: 16,
+    lineHeight: 22,
   },
   body: {
-    fontFamily: sansFont,
+    fontFamily: 'sans-serif',
     fontWeight: '400' as const,
+    fontSize: 15,
+    lineHeight: 22,
   },
   bodyMedium: {
-    fontFamily: sansFont,
+    fontFamily: 'sans-serif-medium',
     fontWeight: '600' as const,
+    fontSize: 15,
+    lineHeight: 21,
+  },
+  caption: {
+    fontFamily: 'sans-serif',
+    fontWeight: '400' as const,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  micro: {
+    fontFamily: 'sans-serif-medium',
+    fontWeight: '600' as const,
+    fontSize: 11,
+    lineHeight: 15,
+    letterSpacing: 0.4,
   },
   mono: {
-    fontFamily: monoFont,
+    fontFamily: 'monospace',
     fontWeight: '600' as const,
-    fontVariant: ['tabular-nums' as const],
+    fontSize: 14,
+    lineHeight: 20,
   },
 };
 
 export const spacing = {
   xs: 4,
   sm: 8,
-  md: 14,
+  md: 12,
+  lg: 16,
+  xl: 20,
+  xxl: 28,
+};
+
+export const radius = {
+  sm: 10,
+  md: 16,
   lg: 20,
-  xl: 28,
-} as const;
+  xl: 24,
+  full: 999,
+};
 
 export const radii = {
-  sharp: 4,
-  input: 8,
-  button: 10,
-  card: 14,
+  sm: 10,
+  card: 22,
+  button: 999,
   pill: 999,
-} as const;
+};
 
 export const theme = {
   typography,
   spacing,
+  radius,
   radii,
 };
 

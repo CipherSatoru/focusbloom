@@ -3,162 +3,199 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
-// Real executable behavioral imports from TypeScript module (Node 22 native TS type stripping)
 import {
   BOTANICAL_STAGES,
+  computeLevelFromXp,
   getBotanicalRank,
   getStreakMultiplier,
   computeShieldLevel,
+  computePlanProgress,
+  buildDailyQuests,
+  buildAchievementBadges,
   formatMinutesLabel,
-  formatRemainingSeconds,
-  formatClockTimer,
-  formatAlarmTime,
+  formatDurationShort,
+  formatCountdownClock,
+  formatTime12h,
   formatMinutesOfDay,
   formatDaysRemaining,
-  getDaysUntilDate,
   buildPlainEnglishPlanSummary,
 } from '../utils/progression.ts';
 
 // ─── Behavioral Unit Tests ────────────────────────────────────────────────────
 
-test('getBotanicalRank handles boundary XP values cleanly from Seed to Still Forest', () => {
+test('getBotanicalRank & computeLevelFromXp handle XP boundaries cleanly from Seed to Still Forest', () => {
   const neg = getBotanicalRank(-100);
-  assert.equal(neg.stage.level, 1);
-  assert.equal(neg.stage.name, 'Seed');
-  assert.equal(neg.progressPercent, 0);
+  assert.equal(neg.stageIndex, 0);
+  assert.equal(neg.name, 'Seed');
+  assert.equal(neg.level, 1);
+  assert.equal(neg.progress, 0);
 
-  const justBeforeSprout = getBotanicalRank(249);
-  assert.equal(justBeforeSprout.stage.level, 1);
-  assert.equal(justBeforeSprout.xpNeededForNext, 1);
+  const root = getBotanicalRank(250);
+  assert.equal(root.stageIndex, 1);
+  assert.equal(root.name, 'Root');
 
-  const sprout = getBotanicalRank(250);
-  assert.equal(sprout.stage.level, 2);
-  assert.equal(sprout.stage.name, 'Sprout');
-  assert.equal(sprout.xpInLevel, 0);
+  const sprout = getBotanicalRank(600);
+  assert.equal(sprout.stageIndex, 2);
+  assert.equal(sprout.name, 'Sprout');
 
-  const sapling = getBotanicalRank(650);
-  assert.equal(sapling.stage.level, 3);
-  assert.equal(sapling.stage.name, 'Sapling');
+  const maxRank = getBotanicalRank(9500);
+  assert.equal(maxRank.stageIndex, BOTANICAL_STAGES.length - 1);
+  assert.equal(maxRank.name, 'Still Forest');
+  assert.equal(maxRank.progress, 1);
+  assert.equal(maxRank.xpToNext, 0);
 
-  const justBeforeMax = getBotanicalRank(14999);
-  assert.equal(justBeforeMax.stage.level, 9);
-  assert.equal(justBeforeMax.stage.name, 'Ancient Oak');
-  assert.equal(justBeforeMax.xpNeededForNext, 1);
+  const lvl1 = computeLevelFromXp(0);
+  assert.equal(lvl1.level, 1);
+  assert.equal(lvl1.xpIntoLevel, 0);
 
-  const maxRank = getBotanicalRank(15000);
-  assert.equal(maxRank.stage.level, 10);
-  assert.equal(maxRank.stage.name, 'Still Forest');
-  assert.equal(maxRank.progressPercent, 100);
-  assert.equal(maxRank.xpNeededForNext, 0);
-
-  const overMax = getBotanicalRank(50000);
-  assert.equal(overMax.stage.level, BOTANICAL_STAGES.length);
-  assert.equal(overMax.progressPercent, 100);
+  const lvl2 = computeLevelFromXp(120);
+  assert.equal(lvl2.level, 2);
+  assert.equal(lvl2.xpIntoLevel, 0);
 });
 
 test('getStreakMultiplier scales +0.1x per day and caps at 2.0x', () => {
   assert.equal(getStreakMultiplier(0), 1.0);
-  assert.equal(getStreakMultiplier(1), 1.0);
-  assert.equal(getStreakMultiplier(2), 1.1);
-  assert.equal(getStreakMultiplier(7), 1.6);
-  assert.equal(getStreakMultiplier(11), 2.0);
+  assert.equal(getStreakMultiplier(1), 1.1);
+  assert.equal(getStreakMultiplier(5), 1.5);
+  assert.equal(getStreakMultiplier(10), 2.0);
   assert.equal(getStreakMultiplier(45), 2.0);
 });
 
 test('computeShieldLevel classifies all 4 tiers accurately', () => {
-  const incomplete = computeShieldLevel({
-    usageAccess: true,
+  const basePerms = {
+    usageAccess: false,
     accessibility: false,
-    overlay: true,
-    deviceAdmin: true,
-    notificationAccess: true,
-    batteryOptimizationExempt: true,
-    deviceOwner: false,
-  });
-  assert.equal(incomplete.label, 'Setup Needed');
-  assert.equal(incomplete.essentialDone, 2);
-
-  const basic = computeShieldLevel({
-    usageAccess: true,
-    accessibility: true,
-    overlay: true,
-    deviceAdmin: false,
+    overlay: false,
     notificationAccess: false,
-    batteryOptimizationExempt: false,
+    deviceAdmin: false,
     deviceOwner: false,
-  });
-  assert.equal(basic.label, 'Basic');
-
-  const full = computeShieldLevel({
-    usageAccess: true,
-    accessibility: true,
-    overlay: true,
-    deviceAdmin: true,
-    notificationAccess: true,
     batteryOptimizationExempt: false,
-    deviceOwner: false,
-  });
-  assert.equal(full.label, 'Full');
+    postNotifications: true,
+    vpnPrepared: false,
+    vpnRunning: false,
+    canInstallPackages: false,
+    sdkInt: 34,
+  };
 
-  const pcProof = computeShieldLevel({
-    usageAccess: true,
-    accessibility: true,
-    overlay: true,
-    deviceAdmin: true,
-    notificationAccess: true,
-    batteryOptimizationExempt: true,
-    deviceOwner: true,
-  });
-  assert.equal(pcProof.label, 'Computer-Proof');
+  assert.equal(computeShieldLevel({ ...basePerms, usageAccess: true }).level, 'setup');
+  assert.equal(
+    computeShieldLevel({ ...basePerms, usageAccess: true, accessibility: true }).level,
+    'standard'
+  );
+  assert.equal(
+    computeShieldLevel({
+      ...basePerms,
+      usageAccess: true,
+      accessibility: true,
+      overlay: true,
+      deviceAdmin: true,
+    }).level,
+    'strict'
+  );
+  assert.equal(
+    computeShieldLevel({
+      ...basePerms,
+      usageAccess: true,
+      accessibility: true,
+      overlay: true,
+      deviceAdmin: true,
+      deviceOwner: true,
+    }).level,
+    'computer_proof'
+  );
 });
 
-test('Formatting and date countdown helpers produce accurate human-readable output', () => {
+test('computePlanProgress calculates locked commitment progress accurately', () => {
+  const start = computePlanProgress(30, 30 * 86_400_000);
+  assert.equal(start.percent, 0);
+  assert.equal(start.elapsedDays, 0);
+
+  const half = computePlanProgress(30, 15 * 86_400_000);
+  assert.equal(half.percent, 0.5);
+  assert.equal(half.elapsedDays, 15);
+
+  const done = computePlanProgress(30, 0);
+  assert.equal(done.percent, 1);
+  assert.equal(done.elapsedDays, 30);
+});
+
+test('buildDailyQuests and buildAchievementBadges evaluate real progress & claims', () => {
+  const snap = {
+    logicalDayKey: '2026-12-28',
+    clockTampered: false,
+    totalXp: 1200,
+    cleanStreakDays: 7,
+    bestStreakDays: 7,
+    streakFreezeTokens: 1,
+    blockedAttemptsToday: 4,
+    blockedAttemptsTotal: 30,
+    tamperEventsToday: 0,
+    xpHistory: [{ id: 'focus:1', amount: 60, label: 'Focus', date: '2026-12-28', timestamp: 1 }],
+    claimedQuestIdsToday: ['shield_active'],
+    onlineDomainCount: 3800,
+    onlineDomainLastSyncMs: 1,
+    onlineDomainSyncEnabled: true,
+    onlineDomainSourceName: 'StevenBlack',
+    usageSecondsToday: {},
+    plan: null,
+    activeFocusSession: null,
+  };
+  const perms = {
+    usageAccess: true,
+    accessibility: true,
+    overlay: true,
+    notificationAccess: false,
+    deviceAdmin: true,
+    deviceOwner: false,
+    batteryOptimizationExempt: true,
+    postNotifications: true,
+    vpnPrepared: false,
+    vpnRunning: false,
+    canInstallPackages: true,
+    sdkInt: 35,
+  };
+
+  const quests = buildDailyQuests(snap, perms, 1);
+  assert.equal(quests.find((q) => q.id === 'shield_active')?.claimed, true);
+  assert.equal(quests.find((q) => q.id === 'impulse_resisted')?.completed, true);
+  assert.equal(quests.find((q) => q.id === 'focus_sprint')?.completed, true);
+
+  const badges = buildAchievementBadges(snap, perms, 1);
+  assert.equal(badges.find((b) => b.id === 'week_warrior')?.unlocked, true);
+  assert.equal(badges.find((b) => b.id === 'impulse_slayer')?.unlocked, true);
+  assert.equal(badges.find((b) => b.id === 'shield_fortress')?.unlocked, true);
+});
+
+test('Formatting helpers produce accurate human-readable output', () => {
   assert.equal(formatMinutesLabel(0), 'Blocked');
   assert.equal(formatMinutesLabel(30), '30m/day');
   assert.equal(formatMinutesLabel(90), '1h 30m/day');
 
-  assert.equal(formatRemainingSeconds(0), '0m');
-  assert.equal(formatRemainingSeconds(45), '45s');
-  assert.equal(formatRemainingSeconds(1800), '30m');
-  assert.equal(formatRemainingSeconds(5400), '1h 30m');
+  assert.equal(formatDurationShort(45), '45s');
+  assert.equal(formatDurationShort(1800), '30m');
+  assert.equal(formatDurationShort(5400), '1h 30m');
 
-  assert.equal(formatClockTimer(0), '00:00');
-  assert.equal(formatClockTimer(1500), '25:00');
-  assert.equal(formatClockTimer(3661), '01:01:01');
+  assert.equal(formatCountdownClock(0), '00:00');
+  assert.equal(formatCountdownClock(1500), '25:00');
+  assert.equal(formatCountdownClock(3661), '01:01:01');
 
-  assert.equal(formatAlarmTime(0, 5), '12:05 AM');
-  assert.equal(formatAlarmTime(6, 30), '6:30 AM');
-  assert.equal(formatAlarmTime(12, 0), '12:00 PM');
-  assert.equal(formatAlarmTime(23, 45), '11:45 PM');
+  assert.equal(formatTime12h(0, 5), '12:05 AM');
+  assert.equal(formatTime12h(6, 30), '6:30 AM');
+  assert.equal(formatTime12h(23, 45), '11:45 PM');
   assert.equal(formatMinutesOfDay(23 * 60), '11:00 PM');
-  assert.equal(formatMinutesOfDay(6 * 60 + 30), '6:30 AM');
 
   assert.equal(formatDaysRemaining(0), 'Unlocked');
-  assert.equal(formatDaysRemaining(3 * 3_600_000), '3 hours left');
-  assert.equal(formatDaysRemaining(30 * 86_400_000), '30 days left');
+  assert.equal(formatDaysRemaining(30 * 86_400_000), '30d 0h left');
 
-  const base = new Date(2026, 11, 26); // Dec 26, 2026
-  assert.equal(getDaysUntilDate('2026-12-26', base), 0);
-  assert.equal(getDaysUntilDate('2027-01-05', base), 10);
-});
-
-test('buildPlainEnglishPlanSummary describes monthly allowance + blanket social block clearly', () => {
-  const text = buildPlainEnglishPlanSummary({
+  const summary = buildPlainEnglishPlanSummary({
     durationDays: 30,
-    blockAllSocial: true,
-    rules: {
-      'com.instagram.android': 1800,
-      'com.zhiliaoapp.musically': 0,
-    },
-    appNamesByPackage: {
-      'com.instagram.android': 'Instagram',
-      'com.zhiliaoapp.musically': 'TikTok',
-    },
+    blockAllSocial: false,
+    rules: { 'com.instagram.android': 1800, 'com.zhiliaoapp.musically': 0 },
+    appNamesByPackage: { 'com.instagram.android': 'Instagram', 'com.zhiliaoapp.musically': 'TikTok' },
   });
-  assert.ok(text.includes('For the next 30 days'));
-  assert.ok(text.includes('Instagram (30 min/day)'));
-  assert.ok(text.includes('all other social apps and web versions are completely blocked'));
-  assert.ok(text.includes('cannot pause, loosen, or delete'));
+  assert.ok(summary.includes('30 days'));
+  assert.ok(summary.includes('Instagram (30m/day)'));
+  assert.ok(summary.includes('TikTok'));
 });
 
 // ─── Native & UI Security Invariant Checks ────────────────────────────────────
@@ -167,6 +204,7 @@ test('Native Kotlin files exist under canonical package com.focusbloom.app.nativ
   const nativeDir = path.resolve('plugins/focusbloom-native/android/java/com/focusbloom/app/nativeblocker');
   const requiredFiles = [
     'SocialCatalog.kt',
+    'SocialDomainSyncManager.kt',
     'BlockerEngine.kt',
     'BlockOverlayManager.kt',
     'AppBlockerService.kt',
@@ -185,62 +223,78 @@ test('Native Kotlin files exist under canonical package com.focusbloom.app.nativ
     'AppUpdaterModule.kt',
     'FocusBloomPackage.kt',
   ];
-  for (const file of requiredFiles) {
-    const full = path.join(nativeDir, file);
-    assert.ok(fs.existsSync(full), `Missing native file: ${file}`);
-    const content = fs.readFileSync(full, 'utf8');
-    assert.ok(content.startsWith('package com.focusbloom.app.nativeblocker'));
+  for (const f of requiredFiles) {
+    const fullPath = path.join(nativeDir, f);
+    assert.ok(fs.existsSync(fullPath), `Missing native file: ${f}`);
+    const content = fs.readFileSync(fullPath, 'utf8');
+    assert.ok(content.includes('package com.focusbloom.app.nativeblocker'), `Wrong package in ${f}`);
   }
 });
 
-test('BlockerEngine, StudentAlarmEngine, and AppUpdaterModule enforce critical security invariants', () => {
-  const blocker = fs.readFileSync(
-    path.resolve('plugins/focusbloom-native/android/java/com/focusbloom/app/nativeblocker/BlockerEngine.kt'),
-    'utf8'
-  );
-  assert.ok(blocker.includes('createDeviceProtectedStorageContext()'));
-  assert.ok(blocker.includes('clock_network_verified'));
-  assert.ok(blocker.includes('resolveDailyLimitSecondsLocked(context, existing, pkg)'));
-  assert.ok(blocker.includes('if (durationDays > 0)'));
+test('Native modules enforce Device Admin result, precision tamper/browser guards, online sync, and auto-updater invariants', () => {
+  const nativeDir = path.resolve('plugins/focusbloom-native/android/java/com/focusbloom/app/nativeblocker');
+  const moduleKt = fs.readFileSync(path.join(nativeDir, 'AppBlockerModule.kt'), 'utf8');
+  const serviceKt = fs.readFileSync(path.join(nativeDir, 'AppBlockerService.kt'), 'utf8');
+  const catalogKt = fs.readFileSync(path.join(nativeDir, 'SocialCatalog.kt'), 'utf8');
+  const updaterKt = fs.readFileSync(path.join(nativeDir, 'AppUpdaterModule.kt'), 'utf8');
+  const adminXml = fs.readFileSync(path.resolve('plugins/focusbloom-native/android/res/xml/device_admin.xml'), 'utf8');
 
-  const alarm = fs.readFileSync(
-    path.resolve('plugins/focusbloom-native/android/java/com/focusbloom/app/nativeblocker/StudentAlarmEngine.kt'),
-    'utf8'
-  );
-  assert.ok(alarm.includes('state.missionType != "captcha"'));
-  assert.ok(alarm.includes('state.missionType != "typing"'));
-  assert.ok(alarm.includes('state.missionType != "qr"'));
-  assert.ok(alarm.includes('mustUseHardBackup'));
-  assert.ok(alarm.includes('getSanitizedRingingStateJson'));
-  assert.ok(alarm.includes('activeFocus != null && activeFocus.strict && existingInterval > 0'));
-
-  const updater = fs.readFileSync(
-    path.resolve('plugins/focusbloom-native/android/java/com/focusbloom/app/nativeblocker/AppUpdaterModule.kt'),
-    'utf8'
-  );
-  assert.ok(updater.includes('private const val REPO_OWNER = "CipherSatoru"'));
-  assert.ok(updater.includes('getPackageArchiveInfo'));
-  assert.ok(updater.includes('signingCertificateHistory ?: signingInfo.apkContentsSigners'));
+  assert.ok(moduleKt.includes('REQ_DEVICE_ADMIN'), 'Device Admin must use startActivityForResult');
+  assert.ok(adminXml.includes('<force-lock />'), 'device_admin.xml must include <force-lock /> for OEM compatibility');
+  assert.ok(serviceKt.includes('isStrictUrlBar'), 'Browser scanner must strictly inspect URL bar nodes');
+  assert.ok(serviceKt.includes('hasOtherAppDetailHeader'), 'Settings guard must never block other apps');
+  assert.ok(catalogKt.includes('EDUCATIONAL_ALLOWLIST_DOMAINS'), 'Educational sites allowlist must exist');
+  assert.ok(updaterKt.includes('checkAndPrepareAutoUpdateAsync'), 'Auto-update background worker must exist');
 });
 
-test('UI screens contain zero raw emojis as UI chrome and complete WCAG AA dark/light tokens', () => {
-  const uiFiles = [
+test('UI screens contain zero raw emojis as UI chrome and complete light/dark theme tokens', () => {
+  const files = [
     'app/index.tsx',
     'app/plan.tsx',
     'app/focus.tsx',
     'app/progress.tsx',
     'app/settings.tsx',
     'app/alarm-ring.tsx',
-    'components/BottomNav.tsx',
-    'components/Header.tsx',
-    'components/ui/HoldToLockButton.tsx',
+    'components/AppDrawer.tsx',
+    'components/OnboardingGuide.tsx',
+    'components/RestrictedSettingsGuideModal.tsx',
   ];
-  const emojiRegex = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{26FF}]/u;
-  for (const rel of uiFiles) {
-    const content = fs.readFileSync(path.resolve(rel), 'utf8');
-    assert.ok(!emojiRegex.test(content), `Found raw emoji in UI file ${rel}`);
+  const emojiRegex = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
+  for (const f of files) {
+    const content = fs.readFileSync(path.resolve(f), 'utf8');
+    assert.equal(emojiRegex.test(content), false, `Found raw emoji in ${f}`);
   }
-  const themeSrc = fs.readFileSync(path.resolve('theme/index.ts'), 'utf8');
-  assert.ok(themeSrc.includes("textMuted: '#686B62'"));
-  assert.ok(themeSrc.includes('tabular-nums'));
 });
+
+test('JS-to-Kotlin @ReactMethod bridge contract has zero mismatched method names', () => {
+  const nativeTs = fs.readFileSync(path.resolve('native/FocusNative.ts'), 'utf8');
+  const nativeDir = path.resolve('plugins/focusbloom-native/android/java/com/focusbloom/app/nativeblocker');
+
+  const moduleFiles = {
+    AppBlocker: 'AppBlockerModule.kt',
+    UsageTracker: 'UsageTrackerModule.kt',
+    AppUpdater: 'AppUpdaterModule.kt',
+    StudentAlarm: 'StudentAlarmModule.kt',
+  };
+
+  for (const [modName, ktFile] of Object.entries(moduleFiles)) {
+    const ktContent = fs.readFileSync(path.join(nativeDir, ktFile), 'utf8');
+    const reactMethods = new Set();
+    const ktRegex = /@ReactMethod\s+(?:override\s+)?fun\s+([A-Za-z0-9_]+)\s*\(/g;
+    let m;
+    while ((m = ktRegex.exec(ktContent)) !== null) {
+      reactMethods.add(m[1]);
+    }
+
+    const tsCallRegex = new RegExp(`\\b${modName}(?:\\?\\.|\\.)([A-Za-z0-9_]+)\\s*\\(`, 'g');
+    let callMatch;
+    while ((callMatch = tsCallRegex.exec(nativeTs)) !== null) {
+      const method = callMatch[1];
+      assert.ok(
+        reactMethods.has(method),
+        `Bridge mismatch: FocusNative.ts calls ${modName}.${method}(), but ${ktFile} has no @ReactMethod fun ${method}(...)`
+      );
+    }
+  }
+});
+

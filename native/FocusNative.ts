@@ -1,29 +1,23 @@
-import { NativeEventEmitter, NativeModules, Platform } from 'react-native';
-import {
-  AppUsageRow,
-  CommitmentPlan,
-  InstalledApp,
-  NativeMathQuestion,
-  NativeMathResult,
+import { NativeModules, NativeEventEmitter, Platform } from 'react-native';
+import type {
+  AutoUpdateStatus,
+  DailyAppUsage,
+  InstalledAppInfo,
   NativeSnapshot,
   PermissionStatus,
   RingingAlarmState,
-  StudentAlarm,
   StudentRoutines,
+  StudyPingConfig,
   UpdateCheckResult,
   UpdateDownloadProgress,
-  WeeklySocialDay,
+  WakeAlarm,
 } from '@/types';
 
-const isAndroid = Platform.OS === 'android';
-const AppBlocker = isAndroid ? NativeModules.AppBlocker : null;
-const UsageTracker = isAndroid ? NativeModules.UsageTracker : null;
-const AppUpdater = isAndroid ? NativeModules.AppUpdater : null;
-const StudentAlarmNative = isAndroid ? NativeModules.StudentAlarm : null;
+const { AppBlocker, UsageTracker, AppUpdater, StudentAlarm } = NativeModules;
 
-export const isNativeAndroidAvailable = Boolean(isAndroid && AppBlocker);
+export const isAndroidNative = Platform.OS === 'android' && Boolean(AppBlocker);
 
-const DEFAULT_PERMISSIONS: PermissionStatus = {
+const EMPTY_PERMISSIONS: PermissionStatus = {
   usageAccess: false,
   accessibility: false,
   overlay: false,
@@ -31,140 +25,254 @@ const DEFAULT_PERMISSIONS: PermissionStatus = {
   deviceAdmin: false,
   deviceOwner: false,
   batteryOptimizationExempt: false,
-  postNotifications: false,
+  postNotifications: true,
   vpnPrepared: false,
   vpnRunning: false,
   canInstallPackages: false,
-  sdkInt: 35,
+  sdkInt: 34,
+};
+
+export const EMPTY_SNAPSHOT: NativeSnapshot = {
+  logicalDayKey: new Date().toISOString().slice(0, 10),
+  clockTampered: false,
+  totalXp: 0,
+  cleanStreakDays: 0,
+  bestStreakDays: 0,
+  streakFreezeTokens: 0,
+  blockedAttemptsToday: 0,
+  blockedAttemptsTotal: 0,
+  tamperEventsToday: 0,
+  xpHistory: [],
+  claimedQuestIdsToday: [],
+  onlineDomainCount: 0,
+  onlineDomainLastSyncMs: 0,
+  onlineDomainSyncEnabled: true,
+  onlineDomainSourceName: 'StevenBlack Social-Only Hosts',
+  usageSecondsToday: {},
+  plan: null,
+  activeFocusSession: null,
+};
+
+export const EMPTY_ROUTINES: StudentRoutines = {
+  bedtimeEnabled: false,
+  bedtimeStartMin: 23 * 60,
+  bedtimeEndMin: 6 * 60,
+  morningLockEnabled: false,
+  morningCompletedDayKey: '',
+};
+
+export const EMPTY_STUDY_PING: StudyPingConfig = {
+  enabled: false,
+  intervalMinutes: 15,
+  activeChallengeCode: '',
+  challengePending: false,
+  challengeDeadlineMs: 0,
+  missedCount: 0,
 };
 
 export async function checkPermissions(): Promise<PermissionStatus> {
-  if (!AppBlocker) return DEFAULT_PERMISSIONS;
-  return await AppBlocker.checkPermissions();
+  if (!isAndroidNative) return EMPTY_PERMISSIONS;
+  try {
+    return await AppBlocker.checkPermissions();
+  } catch {
+    return EMPTY_PERMISSIONS;
+  }
 }
 
 export async function openUsageAccessSettings(): Promise<boolean> {
-  if (!AppBlocker) return false;
-  return await AppBlocker.openUsageAccessSettings();
+  if (!isAndroidNative) return false;
+  return AppBlocker.openUsageAccessSettings();
 }
 
 export async function openAccessibilitySettings(): Promise<boolean> {
-  if (!AppBlocker) return false;
-  return await AppBlocker.openAccessibilitySettings();
+  if (!isAndroidNative) return false;
+  return AppBlocker.openAccessibilitySettings();
 }
 
 export async function openOverlaySettings(): Promise<boolean> {
-  if (!AppBlocker) return false;
-  return await AppBlocker.openOverlaySettings();
+  if (!isAndroidNative) return false;
+  return AppBlocker.openOverlaySettings();
 }
 
 export async function openNotificationAccessSettings(): Promise<boolean> {
-  if (!AppBlocker) return false;
-  return await AppBlocker.openNotificationAccessSettings();
+  if (!isAndroidNative) return false;
+  return AppBlocker.openNotificationAccessSettings();
 }
 
 export async function openAppInfoSettings(): Promise<boolean> {
-  if (!AppBlocker) return false;
-  return await AppBlocker.openAppInfoSettings();
+  if (!isAndroidNative) return false;
+  return AppBlocker.openAppInfoSettings();
 }
 
 export async function requestDeviceAdmin(): Promise<boolean> {
-  if (!AppBlocker) return false;
-  return await AppBlocker.requestDeviceAdmin();
+  if (!isAndroidNative) return false;
+  return AppBlocker.requestDeviceAdmin();
+}
+
+export async function deactivateDeviceAdmin(): Promise<{ success: boolean; message: string }> {
+  if (!isAndroidNative || !AppBlocker.deactivateDeviceAdmin) {
+    return { success: false, message: 'Unavailable in preview.' };
+  }
+  return AppBlocker.deactivateDeviceAdmin();
 }
 
 export async function requestBatteryOptimizationExemption(): Promise<boolean> {
-  if (!AppBlocker) return false;
-  return await AppBlocker.requestBatteryOptimizationExemption();
+  if (!isAndroidNative) return false;
+  return AppBlocker.requestBatteryOptimizationExemption();
 }
 
 export async function requestPostNotificationsPermission(): Promise<boolean> {
-  if (!AppBlocker) return false;
-  return await AppBlocker.requestPostNotificationsPermission();
+  if (!isAndroidNative) return false;
+  return AppBlocker.requestPostNotificationsPermission();
 }
 
 export async function enableDnsVpn(): Promise<boolean> {
-  if (!AppBlocker) return false;
-  return await AppBlocker.enableDnsVpn();
+  if (!isAndroidNative) return false;
+  return AppBlocker.enableDnsVpn();
 }
 
 export async function disableDnsVpn(): Promise<boolean> {
-  if (!AppBlocker) return false;
-  return await AppBlocker.disableDnsVpn();
+  if (!isAndroidNative) return false;
+  return AppBlocker.disableDnsVpn();
 }
 
 export async function clearDeviceOwner(): Promise<{ success: boolean; message: string }> {
-  if (!AppBlocker) return { success: false, message: 'Available on Android devices.' };
-  return await AppBlocker.clearDeviceOwner();
+  if (!isAndroidNative) return { success: false, message: 'Only available on Android.' };
+  return AppBlocker.clearDeviceOwner();
 }
 
-export async function commitNativePlan(
-  plan: Partial<CommitmentPlan> & {
-    isLocked: boolean;
-    durationDays: number;
-    rules: Record<string, number>;
+export async function syncOnlineSocialDomains(): Promise<{
+  success: boolean;
+  message: string;
+  domainCount: number;
+  lastSyncUtcMs: number;
+  sourceName: string;
+  enabled: boolean;
+}> {
+  if (!isAndroidNative || !AppBlocker.syncOnlineSocialDomains) {
+    return {
+      success: false,
+      message: 'Online domain sync runs on Android devices.',
+      domainCount: 0,
+      lastSyncUtcMs: 0,
+      sourceName: 'StevenBlack Social-Only Hosts',
+      enabled: true,
+    };
   }
-): Promise<{ success: boolean; message: string }> {
-  if (!AppBlocker) {
-    return { success: true, message: plan.isLocked ? 'Plan locked (preview mode).' : 'Plan saved.' };
-  }
-  return await AppBlocker.commitPlan(JSON.stringify(plan));
+  return AppBlocker.syncOnlineSocialDomains();
 }
 
-export async function getNativeSnapshot(): Promise<NativeSnapshot | null> {
-  if (!AppBlocker) return null;
+export async function setOnlineSocialSyncEnabled(enabled: boolean): Promise<boolean> {
+  if (!isAndroidNative || !AppBlocker.setOnlineSocialSyncEnabled) return false;
+  return AppBlocker.setOnlineSocialSyncEnabled(enabled);
+}
+
+export async function commitNativePlan(plan: {
+  planId: string;
+  name: string;
+  isLocked: boolean;
+  strictMode: boolean;
+  blockAllSocial: boolean;
+  freezeUpdatesWhileLocked: boolean;
+  networkDnsShieldEnabled: boolean;
+  durationDays: number;
+  activeDaysOfWeek: number[];
+  rules: Record<string, number>;
+  customBlockedDomains: string[];
+}): Promise<{ success: boolean; message: string }> {
+  if (!isAndroidNative) {
+    return { success: true, message: 'Preview mode: plan saved locally.' };
+  }
+  return AppBlocker.commitPlan(JSON.stringify(plan));
+}
+
+export async function getNativeSnapshot(): Promise<NativeSnapshot> {
+  if (!isAndroidNative) return EMPTY_SNAPSHOT;
   try {
     const raw = await AppBlocker.getNativeSnapshot();
     const parsed = JSON.parse(raw);
     return {
-      logicalDayKey: parsed.logicalDayKey || '',
-      clockTampered: Boolean(parsed.clockTampered),
-      totalXp: Number(parsed.totalXp || 0),
-      cleanStreakDays: Number(parsed.cleanStreakDays || 0),
-      bestStreakDays: Number(parsed.bestStreakDays || 0),
-      blockedAttemptsToday: Number(parsed.blockedAttemptsToday || 0),
-      blockedAttemptsTotal: Number(parsed.blockedAttemptsTotal || 0),
-      tamperEventsToday: Number(parsed.tamperEventsToday || 0),
-      xpHistory: Array.isArray(parsed.xpHistory) ? parsed.xpHistory : [],
-      usageSecondsToday: parsed.usageSecondsToday || {},
-      plan: parsed.plan && parsed.plan.planId ? parsed.plan : null,
-      activeFocusSession: parsed.activeFocusSession || null,
+      ...EMPTY_SNAPSHOT,
+      ...parsed,
+      claimedQuestIdsToday: parsed.claimedQuestIdsToday ?? [],
+      xpHistory: parsed.xpHistory ?? [],
+      usageSecondsToday: parsed.usageSecondsToday ?? {},
+      plan: parsed.plan ?? null,
+      activeFocusSession: parsed.activeFocusSession ?? null,
     };
   } catch {
-    return null;
+    return EMPTY_SNAPSHOT;
   }
 }
 
-export async function startNativeFocusSession(
-  durationMinutes: number,
+export async function startFocusSession(durationMinutes: number, strict: boolean) {
+  return startFocusSessionSeconds(durationMinutes * 60, strict);
+}
+
+export async function startFocusSessionSeconds(
+  durationSeconds: number,
   strict: boolean
 ): Promise<{ sessionId: string; strict: boolean; targetDurationSeconds: number } | null> {
-  if (!AppBlocker) return null;
-  return await AppBlocker.startFocusSession(durationMinutes, strict);
+  if (!isAndroidNative) {
+    return {
+      sessionId: `preview-${Date.now()}`,
+      strict,
+      targetDurationSeconds: durationSeconds,
+    };
+  }
+  if (AppBlocker.startFocusSessionSeconds) {
+    return AppBlocker.startFocusSessionSeconds(durationSeconds, strict);
+  }
+  return AppBlocker.startFocusSession(Math.max(1, Math.round(durationSeconds / 60)), strict);
 }
 
-export async function endNativeFocusSessionEarly(): Promise<{ success: boolean; message: string }> {
-  if (!AppBlocker) return { success: true, message: 'Session ended.' };
-  return await AppBlocker.endFocusSessionEarly();
+export async function endFocusSessionEarly(): Promise<{ success: boolean; message: string }> {
+  if (!isAndroidNative) return { success: true, message: 'Session ended.' };
+  return AppBlocker.endFocusSessionEarly();
 }
 
-export async function awardNativeHabitXp(habitId: string, habitName: string): Promise<number> {
-  if (!AppBlocker) return 30;
-  return await AppBlocker.awardHabitXp(habitId, habitName);
+export async function awardHabitXp(habitId: string, habitName: string): Promise<number> {
+  if (!isAndroidNative) return 30;
+  try {
+    return await AppBlocker.awardHabitXp(habitId, habitName);
+  } catch {
+    return 0;
+  }
+}
+
+export async function claimDailyQuestXp(
+  questId: string,
+  label: string,
+  amount: number
+): Promise<number> {
+  if (!isAndroidNative || !AppBlocker.claimDailyQuest) return amount;
+  try {
+    return await AppBlocker.claimDailyQuest(questId, label, amount);
+  } catch {
+    return 0;
+  }
 }
 
 export async function setNativeThemePreference(mode: 'system' | 'light' | 'dark'): Promise<void> {
-  if (!AppBlocker) return;
-  await AppBlocker.setThemePreference(mode);
+  if (!isAndroidNative) return;
+  try {
+    await AppBlocker.setThemePreference(mode);
+  } catch {
+    // Ignore
+  }
 }
 
-export async function startNativeBlockingService(): Promise<void> {
-  if (!AppBlocker) return;
-  await AppBlocker.startBlockingService();
+export async function startBlockingService(): Promise<void> {
+  if (!isAndroidNative) return;
+  try {
+    await AppBlocker.startBlockingService();
+  } catch {
+    // Ignore
+  }
 }
 
-export async function getInstalledApps(): Promise<InstalledApp[]> {
-  if (!AppBlocker) return [];
+export async function getInstalledApps(): Promise<InstalledAppInfo[]> {
+  if (!isAndroidNative) return [];
   try {
     return await AppBlocker.getInstalledApps();
   } catch {
@@ -172,167 +280,173 @@ export async function getInstalledApps(): Promise<InstalledApp[]> {
   }
 }
 
-// ─── Usage Tracker ─────────────────────────────────────────────────────
-
-export async function getTodayUsage(): Promise<AppUsageRow[]> {
-  if (!UsageTracker) return [];
+export async function getDailyAppUsage(): Promise<DailyAppUsage[]> {
+  if (!isAndroidNative || !UsageTracker) return [];
   try {
-    return await UsageTracker.getTodayUsage();
+    return await UsageTracker.getDailyUsageStats();
   } catch {
     return [];
   }
 }
 
-export async function getWeeklySocialUsage(): Promise<WeeklySocialDay[]> {
-  if (!UsageTracker) return [];
+export async function getWeeklyUsageTotals(): Promise<Array<{ date: string; minutes: number }>> {
+  if (!isAndroidNative || !UsageTracker) return [];
   try {
-    return await UsageTracker.getWeeklySocialUsage();
+    return await UsageTracker.getWeeklyUsageTotals();
   } catch {
     return [];
   }
 }
 
-// ─── In-App Self-Updater ───────────────────────────────────────────────
+// ─── Student Alarms, Study Presence Check-In & Routines ─────────────
 
-export async function getCurrentAppVersion(): Promise<{ versionName: string; versionCode: number }> {
-  if (!AppUpdater) return { versionName: '2.0.0', versionCode: 2 };
+export async function getStudentAlarms(): Promise<WakeAlarm[]> {
+  if (!isAndroidNative || !StudentAlarm) return [];
   try {
-    return await AppUpdater.getCurrentVersion();
-  } catch {
-    return { versionName: '2.0.0', versionCode: 2 };
-  }
-}
-
-export async function checkForUpdates(): Promise<UpdateCheckResult> {
-  if (!AppUpdater) {
-    return {
-      checked: false,
-      updateAvailable: false,
-      currentVersion: '2.0.0',
-      statusMessage: 'In-app updates are available on Android devices.',
-    };
-  }
-  return await AppUpdater.checkForUpdates();
-}
-
-export async function openInstallUnknownAppsSettings(): Promise<boolean> {
-  if (!AppUpdater) return false;
-  return await AppUpdater.openInstallUnknownAppsSettings();
-}
-
-export async function downloadAndInstallUpdate(): Promise<{
-  success: boolean;
-  needsInstallPermission: boolean;
-  message: string;
-}> {
-  if (!AppUpdater) {
-    return {
-      success: false,
-      needsInstallPermission: false,
-      message: 'In-app updates are available on Android devices.',
-    };
-  }
-  return await AppUpdater.downloadAndInstallUpdate();
-}
-
-export function subscribeUpdateProgress(
-  listener: (progress: UpdateDownloadProgress) => void
-): () => void {
-  if (!AppUpdater) return () => {};
-  const emitter = new NativeEventEmitter(AppUpdater);
-  const sub = emitter.addListener('UpdateDownloadProgress', listener);
-  return () => sub.remove();
-}
-
-// ─── Student Alarms, Study Presence Check-In & Routines ────────────────
-
-export async function getStudentAlarms(): Promise<StudentAlarm[]> {
-  if (!StudentAlarmNative) return [];
-  try {
-    const raw = await StudentAlarmNative.getAlarms();
+    const raw = await StudentAlarm.getAlarms();
     return JSON.parse(raw);
   } catch {
     return [];
   }
 }
 
-export async function saveStudentAlarm(alarm: StudentAlarm): Promise<boolean> {
-  if (!StudentAlarmNative) return true;
-  return await StudentAlarmNative.saveAlarm(JSON.stringify(alarm));
+export async function saveStudentAlarm(alarm: WakeAlarm): Promise<{ success: boolean; message: string }> {
+  if (!isAndroidNative || !StudentAlarm) {
+    return { success: true, message: 'Alarm saved in preview mode.' };
+  }
+  const ok = await StudentAlarm.saveAlarm(JSON.stringify(alarm));
+  return { success: Boolean(ok), message: ok ? 'Alarm saved.' : 'Could not save alarm.' };
 }
 
-export async function deleteStudentAlarm(alarmId: string): Promise<boolean> {
-  if (!StudentAlarmNative) return true;
-  return await StudentAlarmNative.deleteAlarm(alarmId);
+export async function deleteStudentAlarm(alarmId: string): Promise<{ success: boolean; message: string }> {
+  if (!isAndroidNative || !StudentAlarm) {
+    return { success: true, message: 'Alarm deleted.' };
+  }
+  const ok = await StudentAlarm.deleteAlarm(alarmId);
+  return { success: Boolean(ok), message: ok ? 'Alarm deleted.' : 'Cannot delete active alarm.' };
 }
 
-export async function triggerTestAlarmNow(alarmId: string): Promise<boolean> {
-  if (!StudentAlarmNative) return false;
-  return await StudentAlarmNative.triggerAlarmNow(alarmId);
+export async function testRingStudentAlarm(alarmId: string): Promise<boolean> {
+  if (!isAndroidNative || !StudentAlarm) return false;
+  return Boolean(await StudentAlarm.triggerAlarmNow(alarmId));
 }
 
 export async function getRingingAlarmState(): Promise<RingingAlarmState | null> {
-  if (!StudentAlarmNative) return null;
+  if (!isAndroidNative || !StudentAlarm) return null;
   try {
-    const raw = await StudentAlarmNative.getRingingState();
-    if (!raw) return null;
+    const raw = await StudentAlarm.getRingingState();
+    if (!raw || raw === 'null' || raw === '{}') return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !parsed.alarmId) return null;
+    return { ...parsed, active: true };
+  } catch {
+    return null;
+  }
+}
+
+export async function getNativeMathQuestion(forceBackupHard = false): Promise<{
+  active: boolean;
+  question: string;
+  solved: number;
+  total: number;
+  isBackup: boolean;
+} | null> {
+  if (!isAndroidNative || !StudentAlarm) {
+    return {
+      active: true,
+      question: '14 + 27',
+      solved: 0,
+      total: forceBackupHard ? 8 : 3,
+      isBackup: forceBackupHard,
+    };
+  }
+  try {
+    const raw = await StudentAlarm.getCurrentMathQuestion(forceBackupHard);
     return JSON.parse(raw);
   } catch {
     return null;
   }
 }
 
+export async function submitNativeMathAnswer(answer: number): Promise<{
+  correct: boolean;
+  completed: boolean;
+  solved: number;
+  total: number;
+  question: string;
+}> {
+  if (!isAndroidNative || !StudentAlarm) {
+    return { correct: true, completed: true, solved: 1, total: 1, question: '' };
+  }
+  const raw = await StudentAlarm.submitMathAnswer(answer);
+  return JSON.parse(raw);
+}
+
 export async function verifyStudyCaptcha(input: string): Promise<boolean> {
-  if (!StudentAlarmNative) return true;
-  return await StudentAlarmNative.verifyStudyCaptcha(input);
+  if (!isAndroidNative || !StudentAlarm) return true;
+  return Boolean(await StudentAlarm.verifyStudyCaptcha(input));
 }
 
 export async function verifyTypingMission(input: string): Promise<boolean> {
-  if (!StudentAlarmNative) return true;
-  return await StudentAlarmNative.verifyTypingMission(input);
+  if (!isAndroidNative || !StudentAlarm) return true;
+  return Boolean(await StudentAlarm.verifyTypingMission(input));
 }
 
 export async function verifyQrMission(scannedValue: string): Promise<boolean> {
-  if (!StudentAlarmNative) return true;
-  return await StudentAlarmNative.verifyQrMission(scannedValue);
+  if (!isAndroidNative || !StudentAlarm) return true;
+  return Boolean(await StudentAlarm.verifyQrMission(scannedValue));
 }
 
-export async function getNativeMathQuestion(forceBackupHard: boolean = false): Promise<NativeMathQuestion> {
-  if (!StudentAlarmNative) {
-    return { active: false, solved: 0, total: 3, question: '', isBackup: forceBackupHard };
+export async function getStudyPingStatus(): Promise<StudyPingConfig> {
+  if (!isAndroidNative || !StudentAlarm) return EMPTY_STUDY_PING;
+  try {
+    if (StudentAlarm.getStudyPingStatus) {
+      const raw = await StudentAlarm.getStudyPingStatus();
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      return { ...EMPTY_STUDY_PING, ...parsed };
+    }
+    const ringing = await getRingingAlarmState();
+    const isPingRinging = Boolean(ringing && ringing.kind === 'study_ping');
+    return {
+      ...EMPTY_STUDY_PING,
+      challengePending: isPingRinging,
+      activeChallengeCode: isPingRinging ? ringing?.captchaCode || '' : '',
+    };
+  } catch {
+    return EMPTY_STUDY_PING;
   }
-  const raw = await StudentAlarmNative.getCurrentMathQuestion(forceBackupHard);
-  return JSON.parse(raw);
 }
 
-export async function submitNativeMathAnswer(answer: number): Promise<NativeMathResult> {
-  if (!StudentAlarmNative) return { correct: true, completed: true };
-  const raw = await StudentAlarmNative.submitMathAnswer(answer);
-  return JSON.parse(raw);
+export async function configureStudyPing(
+  enabled: boolean,
+  intervalMinutes: number
+): Promise<{ success: boolean; message: string }> {
+  if (!isAndroidNative || !StudentAlarm) {
+    return { success: true, message: 'Saved in preview.' };
+  }
+  const ok = await StudentAlarm.configureStudyPing(enabled ? intervalMinutes : 0);
+  return {
+    success: Boolean(ok),
+    message: ok
+      ? 'Study check-in updated.'
+      : 'Cannot disable or loosen Study Check-In while a strict focus session is active.',
+  };
 }
 
-export async function configureStudyPing(intervalMinutes: number): Promise<boolean> {
-  if (!StudentAlarmNative) return true;
-  return await StudentAlarmNative.configureStudyPing(intervalMinutes);
-}
-
-export async function triggerTestStudyPing(): Promise<string> {
-  if (!StudentAlarmNative) return '';
-  return await StudentAlarmNative.triggerTestStudyPing();
+export async function respondToStudyPing(code: string): Promise<{ success: boolean; message: string }> {
+  const ok = await verifyStudyCaptcha(code);
+  return { success: ok, message: ok ? 'Checked in!' : 'Code did not match. Try again.' };
 }
 
 export async function getStudentRoutines(): Promise<StudentRoutines> {
-  if (!StudentAlarmNative) {
-    return {
-      bedtimeEnabled: false,
-      bedtimeStartMin: 23 * 60,
-      bedtimeEndMin: 6 * 60 + 30,
-      morningLockEnabled: false,
-      bedtimeActiveNow: false,
-      morningLockActiveNow: false,
-    };
+  if (!isAndroidNative || !StudentAlarm) return EMPTY_ROUTINES;
+  try {
+    const raw = await StudentAlarm.getRoutines();
+    if (typeof raw === 'string') return { ...EMPTY_ROUTINES, ...JSON.parse(raw) };
+    return { ...EMPTY_ROUTINES, ...raw };
+  } catch {
+    return EMPTY_ROUTINES;
   }
-  return await StudentAlarmNative.getRoutines();
 }
 
 export async function saveStudentRoutines(
@@ -341,11 +455,102 @@ export async function saveStudentRoutines(
   bedtimeEndMin: number,
   morningLockEnabled: boolean
 ): Promise<{ success: boolean; message: string }> {
-  if (!StudentAlarmNative) return { success: true, message: 'Routines saved.' };
-  return await StudentAlarmNative.saveRoutines(
-    bedtimeEnabled,
-    bedtimeStartMin,
-    bedtimeEndMin,
-    morningLockEnabled
-  );
+  if (!isAndroidNative || !StudentAlarm) {
+    return { success: true, message: 'Routines saved.' };
+  }
+  return StudentAlarm.saveRoutines(bedtimeEnabled, bedtimeStartMin, bedtimeEndMin, morningLockEnabled);
+}
+
+export async function checkCanScheduleExactAlarms(): Promise<boolean> {
+  return true;
+}
+
+export async function openExactAlarmSettings(): Promise<boolean> {
+  if (!isAndroidNative) return false;
+  return openAppInfoSettings();
+}
+
+// ─── Self-Updater & Auto-Update ─────────────────────────────────────
+
+export async function getCurrentAppVersion(): Promise<{ versionName: string; versionCode: number }> {
+  if (!isAndroidNative || !AppUpdater) {
+    return { versionName: '2.1.0', versionCode: 4 };
+  }
+  return AppUpdater.getCurrentVersion();
+}
+
+export async function checkForAppUpdates(): Promise<UpdateCheckResult> {
+  if (!isAndroidNative || !AppUpdater) {
+    return {
+      checked: true,
+      updateAvailable: false,
+      currentVersion: '2.1.0',
+      latestVersion: '2.1.0',
+      apkSizeBytes: 0,
+      releaseNotes: '',
+      hasChecksum: true,
+      frozenByPlan: false,
+      canInstallNow: false,
+      statusMessage: 'You are on the latest version.',
+    };
+  }
+  return AppUpdater.checkForUpdates();
+}
+
+export async function downloadAndInstallUpdate(): Promise<{
+  success: boolean;
+  needsInstallPermission: boolean;
+  message: string;
+}> {
+  if (!isAndroidNative || !AppUpdater) {
+    return { success: false, needsInstallPermission: false, message: 'Only available on Android.' };
+  }
+  return AppUpdater.downloadAndInstallUpdate();
+}
+
+export async function openInstallUnknownAppsSettings(): Promise<boolean> {
+  if (!isAndroidNative || !AppUpdater) return false;
+  return AppUpdater.openInstallUnknownAppsSettings();
+}
+
+export async function setAutoUpdateEnabled(enabled: boolean): Promise<boolean> {
+  if (!isAndroidNative || !AppUpdater?.setAutoUpdateEnabled) return false;
+  return AppUpdater.setAutoUpdateEnabled(enabled);
+}
+
+export async function checkAutoUpdateBackground(): Promise<boolean> {
+  if (!isAndroidNative || !AppUpdater?.checkAutoUpdateBackground) return false;
+  return AppUpdater.checkAutoUpdateBackground();
+}
+
+export async function getAutoUpdateStatus(): Promise<AutoUpdateStatus> {
+  if (!isAndroidNative || !AppUpdater?.getAutoUpdateStatus) {
+    return {
+      autoUpdateEnabled: true,
+      hasReadyApk: false,
+      readyVersionName: '',
+      readyVersionCode: 0,
+    };
+  }
+  return AppUpdater.getAutoUpdateStatus();
+}
+
+export async function triggerAutoUpdateCheckAndInstall(): Promise<{
+  prompted: boolean;
+  needsInstallPermission: boolean;
+  readyVersionName: string;
+}> {
+  if (!isAndroidNative || !AppUpdater?.triggerAutoUpdateCheckAndInstall) {
+    return { prompted: false, needsInstallPermission: false, readyVersionName: '' };
+  }
+  return AppUpdater.triggerAutoUpdateCheckAndInstall();
+}
+
+export function subscribeUpdateDownloadProgress(
+  callback: (progress: UpdateDownloadProgress) => void
+): () => void {
+  if (!isAndroidNative || !AppUpdater) return () => {};
+  const emitter = new NativeEventEmitter(AppUpdater);
+  const sub = emitter.addListener('UpdateDownloadProgress', callback);
+  return () => sub.remove();
 }

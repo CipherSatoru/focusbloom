@@ -62,13 +62,16 @@ jobs:
           test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/FocusDnsVpnService.kt
           test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/StudentAlarmEngine.kt
           test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/AlarmRingingService.kt
+          test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/SocialDomainSyncManager.kt
           test -f android/app/src/main/res/xml/file_paths.xml
           test -f android/app/src/main/res/xml/device_admin.xml
           test -f android/app/src/main/res/xml/accessibility_service_config.xml
           grep -q "FocusBloomPackage()" android/app/src/main/java/com/focusbloom/app/MainApplication.kt
           grep -q "PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android/app/src/main/AndroidManifest.xml
+          grep -q "android.permission.ACCESS_NETWORK_STATE" android/app/src/main/AndroidManifest.xml
           grep -q "android.permission.WAKE_LOCK" android/app/src/main/AndroidManifest.xml
           grep -q "android.permission.USE_FULL_SCREEN_INTENT" android/app/src/main/AndroidManifest.xml
+          grep -q 'tools:node="remove"' android/app/src/main/AndroidManifest.xml
           grep -q "androidx.core.content.FileProvider" android/app/src/main/AndroidManifest.xml
           grep -q "FocusBloomDeviceAdmin" android/app/src/main/AndroidManifest.xml
 

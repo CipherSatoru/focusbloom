@@ -41,6 +41,10 @@ class ProtectionWatchdogService : Service() {
         private const val ACCESSIBILITY_ALERT_ID = 4102
         private const val HEARTBEAT_INTERVAL_MS = 10_000L
 
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
         fun ensureRunning(context: Context) {
             try {
                 val intent = Intent(context.applicationContext, ProtectionWatchdogService::class.java)
@@ -78,6 +82,7 @@ class ProtectionWatchdogService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var receiverRegistered = false
+    private var tickCounter = 0
 
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -98,16 +103,22 @@ class ProtectionWatchdogService : Service() {
     private val heartbeatRunnable = object : Runnable {
         override fun run() {
             try {
+                tickCounter++
                 BlockerEngine.reconcileTimeAndRollover(this@ProtectionWatchdogService)
                 BlockerEngine.syncWithUsageEvents(this@ProtectionWatchdogService)
                 StudentAlarmEngine.checkAndTriggerStudyPingIfDue(this@ProtectionWatchdogService)
                 checkAccessibilityHealth()
                 updateNotification()
 
+                // Periodically refresh online social domain list & check for automatic app updates
+                if (tickCounter == 2 || tickCounter % 360 == 0) {
+                    SocialDomainSyncManager.syncIfStaleAsync(this@ProtectionWatchdogService)
+                    AppUpdaterModule.checkAndPrepareAutoUpdateAsync(this@ProtectionWatchdogService)
+                }
+
                 val plan = BlockerEngine.getPlan(this@ProtectionWatchdogService)
                 if (plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L) {
                     FocusBloomDeviceAdmin.syncRestrictions(this@ProtectionWatchdogService, plan)
-                    // Schedule wake fallback near commitment expiry or 15 min
                     val nextWake = minOf(plan.remainingCommitmentMs + 5_000L, 15 * 60 * 1000L)
                     scheduleFallbackHeartbeat(this@ProtectionWatchdogService, max(60_000L, nextWake))
                 }
@@ -140,6 +151,7 @@ class ProtectionWatchdogService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         BlockerEngine.init(this)
         createChannels()
         startAsForeground()
@@ -166,12 +178,21 @@ class ProtectionWatchdogService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        isRunning = true
         startAsForeground()
         updateNotification()
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (BlockerEngine.isPlanActivelyLocked(this)) {
+            scheduleFallbackHeartbeat(this, 3_000L)
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        isRunning = false
         handler.removeCallbacks(heartbeatRunnable)
         if (receiverRegistered) {
             try {
@@ -188,7 +209,7 @@ class ProtectionWatchdogService : Service() {
             packageReceiverRegistered = false
         }
         if (BlockerEngine.isPlanActivelyLocked(this)) {
-            scheduleFallbackHeartbeat(this, 60_000L)
+            scheduleFallbackHeartbeat(this, 5_000L)
         }
         super.onDestroy()
     }

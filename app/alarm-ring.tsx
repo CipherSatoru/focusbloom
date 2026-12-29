@@ -286,7 +286,7 @@ export default function AlarmRingScreen() {
         {effectiveMission === 'math' && mathQ && (
           <Card padding="lg" style={styles.card}>
             <View style={styles.rowBetween}>
-              <Text style={[styles.caption, { color: colors.ochreText, fontWeight: '600' }]}>
+              <Text style={[styles.caption, { color: colors.warningText, fontWeight: '600' }]}>
                 {mathQ.isBackup ? 'BACKUP MISSION (HARD)' : 'MATH MISSION'}
               </Text>
               <Text style={[styles.monoSmall, { color: colors.textSecondary, fontFamily: theme.typography.mono.fontFamily }]}>

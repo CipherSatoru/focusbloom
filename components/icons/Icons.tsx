@@ -181,7 +181,7 @@ export const ChevronLeftIcon: React.FC<IconProps> = ({ size = 18, color = '#5559
   </Svg>
 );
 
-export const FlameIcon: React.FC<IconProps> = ({ size = 18, color = '#B8844E', strokeWidth = 1.8 }) => (
+export const FlameIcon: React.FC<IconProps> = ({ size = 18, color = '#1A73E8', strokeWidth = 1.8 }) => (
   <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
     <Path
       d="M12.5 3.5C12.5 7 9 8.8 9 13.2C9 16 10.6 18 12.2 18.8C11.5 17.4 11.7 15.8 12.8 14.8C13.6 16.2 14.2 17.5 13.6 19.2C16.2 18.4 18 15.9 18 12.8C18 8.9 15.4 6 12.5 3.5Z"
@@ -191,6 +191,72 @@ export const FlameIcon: React.FC<IconProps> = ({ size = 18, color = '#B8844E', s
       strokeLinejoin="round"
     />
     <Path d="M8.5 19.5C6.8 18.2 6 16.3 6 14.2C6 11.8 7.2 10 8.5 8.8" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" />
+  </Svg>
+);
+
+export const MenuIcon: React.FC<IconProps> = ({ size = 22, color = '#1F1F1F', strokeWidth = 1.9 }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Line x1="4" y1="7" x2="20" y2="7" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" />
+    <Line x1="4" y1="12" x2="20" y2="12" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" />
+    <Line x1="4" y1="17" x2="15" y2="17" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" />
+  </Svg>
+);
+
+export const MoreVerticalIcon: React.FC<IconProps> = ({ size = 20, color = '#1F1F1F' }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Circle cx="12" cy="6" r="1.6" fill={color} />
+    <Circle cx="12" cy="12" r="1.6" fill={color} />
+    <Circle cx="12" cy="18" r="1.6" fill={color} />
+  </Svg>
+);
+
+export const XIcon: React.FC<IconProps> = ({ size = 18, color = '#444746', strokeWidth = 2 }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Line x1="6" y1="6" x2="18" y2="18" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" />
+    <Line x1="18" y1="6" x2="6" y2="18" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" />
+  </Svg>
+);
+
+export const GlobeIcon: React.FC<IconProps> = ({ size = 18, color = '#1A73E8', strokeWidth = 1.8 }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Circle cx="12" cy="12" r="8.5" stroke={color} strokeWidth={strokeWidth} />
+    <Path d="M3.8 12H20.2" stroke={color} strokeWidth={strokeWidth} />
+    <Path d="M12 3.5C14.5 6.2 15.8 9 15.8 12C15.8 15 14.5 17.8 12 20.5C9.5 17.8 8.2 15 8.2 12C8.2 9 9.5 6.2 12 3.5Z" stroke={color} strokeWidth={strokeWidth} />
+  </Svg>
+);
+
+export const TrophyIcon: React.FC<IconProps> = ({ size = 18, color = '#1A73E8', strokeWidth = 1.8 }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Path d="M8 4H16V10C16 12.2 14.2 14 12 14C9.8 14 8 12.2 8 10V4Z" stroke={color} strokeWidth={strokeWidth} strokeLinejoin="round" />
+    <Path d="M8 6H5.5C5.5 8.5 6.5 10 8 10.5M16 6H18.5C18.5 8.5 17.5 10 16 10.5" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" />
+    <Line x1="12" y1="14" x2="12" y2="18.5" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" />
+    <Line x1="8.5" y1="19" x2="15.5" y2="19" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" />
+  </Svg>
+);
+
+export const ZapIcon: React.FC<IconProps> = ({ size = 18, color = '#1A73E8', strokeWidth = 1.8 }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Path d="M13 3L5.5 13.5H12L11 21L18.5 10.5H12L13 3Z" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" />
+  </Svg>
+);
+
+export const HelpCircleIcon: React.FC<IconProps> = ({ size = 18, color = '#444746', strokeWidth = 1.8 }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Circle cx="12" cy="12" r="8.5" stroke={color} strokeWidth={strokeWidth} />
+    <Path d="M9.6 9.5C9.9 8.2 10.9 7.5 12.2 7.5C13.6 7.5 14.6 8.4 14.6 9.7C14.6 10.8 13.8 11.4 12.8 12C12.2 12.4 12 12.8 12 13.6" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" />
+    <Circle cx="12" cy="16.4" r="1" fill={color} />
+  </Svg>
+);
+
+export const TrashIcon: React.FC<IconProps> = ({ size = 16, color = '#B3261E', strokeWidth = 1.8 }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Path d="M4.5 7H19.5M9.5 7V5C9.5 4.45 9.95 4 10.5 4H13.5C14.05 4 14.5 4.45 14.5 5V7M7 7L7.8 19C7.85 19.6 8.35 20 8.95 20H15.05C15.65 20 16.15 19.6 16.2 19L17 7" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" />
+  </Svg>
+);
+
+export const ChevronDownIcon: React.FC<IconProps> = ({ size = 18, color = '#444746', strokeWidth = 1.9 }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Path d="M6 9L12 15L18 9" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" />
   </Svg>
 );
 
