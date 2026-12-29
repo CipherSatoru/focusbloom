@@ -28,13 +28,11 @@ import {
   GlobeIcon,
   MoonIcon,
 } from '@/components/icons/Icons';
-import { useStore } from '@/store';
+import { hasAllCoreProtections, useStore } from '@/store';
 import {
   commitNativePlan,
   enableDnsVpn,
   isAndroidNative,
-  openDeviceAdminSettings,
-  requestDeviceAdmin,
   saveStudentRoutines,
   syncOnlineSocialDomains,
 } from '@/native/FocusNative';
@@ -67,6 +65,8 @@ export default function PlanScreen() {
   const routines = useStore((s) => s.routines);
   const hydrateFromNative = useStore((s) => s.hydrateFromNative);
   const refreshPermissions = useStore((s) => s.refreshPermissions);
+  const loadInstalledApps = useStore((s) => s.loadInstalledApps);
+  const openSetupWizard = useStore((s) => s.openSetupWizard);
   const setFallbackPlan = useStore((s) => s.setFallbackPlan);
 
   const existingPlan = snapshot.plan;
@@ -151,6 +151,7 @@ export default function PlanScreen() {
 
   // STRICT: Only display apps the user explicitly put into their plan!
   const selectedAppRows = useMemo(() => {
+    const uninstalledSet = new Set(snapshot.uninstalledGuardedPackages || []);
     return Object.keys(rules).map((pkg) => ({
       packageName: pkg,
       name: installedByPkg[pkg]?.name || appNamesByPkg[pkg] || pkg.split('.').pop() || pkg,
@@ -158,8 +159,19 @@ export default function PlanScreen() {
       limitSec: rules[pkg],
       usedSec: snapshot.usageSecondsToday[pkg] || 0,
       isLockedRule: Boolean(isLocked && existingPlan && pkg in existingPlan.rules),
+      isUninstalled:
+        uninstalledSet.has(pkg) || (installedApps.length > 0 && !installedByPkg[pkg]),
     }));
-  }, [rules, installedByPkg, appNamesByPkg, snapshot.usageSecondsToday, isLocked, existingPlan]);
+  }, [
+    rules,
+    installedByPkg,
+    installedApps.length,
+    appNamesByPkg,
+    snapshot.usageSecondsToday,
+    snapshot.uninstalledGuardedPackages,
+    isLocked,
+    existingPlan,
+  ]);
 
   const planProgress = useMemo(() => {
     if (!isLocked || !existingPlan) return null;
@@ -391,6 +403,11 @@ export default function PlanScreen() {
     }
   };
 
+  const handleOpenAppPicker = () => {
+    loadInstalledApps(true).catch(() => {});
+    setShowAppPicker(true);
+  };
+
   const handleCommit = async (lockNow: boolean) => {
     if (Object.keys(rules).length === 0 && !blockAllSocial && customDomains.length === 0) {
       Alert.alert(
@@ -400,33 +417,14 @@ export default function PlanScreen() {
       return;
     }
 
-    if (lockNow && !isLocked && isAndroidNative && !permissions.deviceAdmin) {
-      Alert.alert(
-        'Grey Out Uninstall Button First?',
-        'Uninstall Guard (Device Admin) is currently OFF. Turn it ON first so Android greys out FocusBloom’s Uninstall button during your locked plan.',
-        [
-          {
-            text: 'Activate Uninstall Guard',
-            onPress: async () => {
-              const active = await requestDeviceAdmin();
-              await refreshPermissions();
-              if (!active) {
-                await openDeviceAdminSettings();
-                await refreshPermissions();
-              }
-            },
-          },
-          {
-            text: 'Lock Without Uninstall Guard',
-            style: 'destructive',
-            onPress: () => {
-              executeCommit(true);
-            },
-          },
-          { text: 'Cancel', style: 'cancel' },
-        ]
-      );
-      return;
+    if (lockNow && !isLocked && isAndroidNative) {
+      const latestPerms = await refreshPermissions();
+      if (!hasAllCoreProtections(latestPerms)) {
+        openSetupWizard(
+          'Turn on all 5 core protections (including Uninstall Guard and Focus Shield) before locking a strict plan so it cannot be deleted or bypassed.'
+        );
+        return;
+      }
     }
 
     await executeCommit(lockNow);
@@ -527,7 +525,7 @@ export default function PlanScreen() {
             Selected Apps ({selectedAppRows.length})
           </Text>
           <TouchableOpacity
-            onPress={() => setShowAppPicker(true)}
+            onPress={handleOpenAppPicker}
             activeOpacity={0.75}
             style={[styles.addBtn, { backgroundColor: colors.primarySoft }]}
           >
@@ -547,7 +545,7 @@ export default function PlanScreen() {
             <View style={[styles.rowStart, { marginTop: 14, gap: 10 }]}>
               <Button
                 title="Pick Apps"
-                onPress={() => setShowAppPicker(true)}
+                onPress={handleOpenAppPicker}
                 style={{ flex: 1 }}
               />
               <Button
@@ -596,13 +594,17 @@ export default function PlanScreen() {
                           {item.name}
                         </Text>
                         <Text style={[styles.microSub, { color: colors.textMuted }]}>
-                          {item.isLockedRule
-                            ? maxLockedMins === 0
-                              ? 'Locked blocked'
-                              : `Locked max ${maxLockedMins}m/day${item.usedSec > 0 ? ` · ${formatDurationShort(item.usedSec)} used today` : ''}`
-                            : item.usedSec > 0
-                              ? `${formatDurationShort(item.usedSec)} used today · Pick daily limit below`
-                              : 'Pick daily usage time or Block below'}
+                          {item.isUninstalled
+                            ? item.isLockedRule
+                              ? `Uninstalled · Locked rule & usage remembered if reinstalled`
+                              : 'Uninstalled · Remove or keep remembered if reinstalled'
+                            : item.isLockedRule
+                              ? maxLockedMins === 0
+                                ? 'Locked blocked'
+                                : `Locked max ${maxLockedMins}m/day${item.usedSec > 0 ? ` · ${formatDurationShort(item.usedSec)} used today` : ''}`
+                              : item.usedSec > 0
+                                ? `${formatDurationShort(item.usedSec)} used today · Pick daily limit below`
+                                : 'Pick daily usage time or Block below'}
                         </Text>
                       </View>
                     </View>

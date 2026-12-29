@@ -11,6 +11,7 @@ import android.provider.Settings
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Calendar
@@ -85,13 +86,16 @@ object BlockerEngine {
         val clearStudyPing: Boolean = false
     )
 
-    private fun getPrefs(context: Context): SharedPreferences {
-        val deviceCtx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+    private fun storageContext(context: Context): Context {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             context.applicationContext.createDeviceProtectedStorageContext()
         } else {
             context.applicationContext
         }
-        return deviceCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    private fun getPrefs(context: Context): SharedPreferences {
+        return storageContext(context).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
     private fun dispatchPostLockDpm(context: Context, action: PostLockDpmAction) {
@@ -401,6 +405,7 @@ object BlockerEngine {
                     customBlockedDomains = existing.customBlockedDomains + sanitizedDomains
                 )
                 writePlanLocked(prefs, tightened)
+                mirrorHiddenVaultLocked(context, prefs, readUsageMapLocked(prefs))
                 postAction = PostLockDpmAction(syncPlan = tightened)
                 return@synchronized Pair(true, "Locked plan tightened.")
             }
@@ -423,6 +428,9 @@ object BlockerEngine {
                 customBlockedDomains = sanitizedDomains
             )
             writePlanLocked(prefs, newPlan)
+            if (lockPlan) {
+                mirrorHiddenVaultLocked(context, prefs, readUsageMapLocked(prefs))
+            }
             // Anchor clock cleanly; mark network-verified ONLY if we obtained verified network UTC!
             anchorClockLocked(
                 context = context,
@@ -448,6 +456,12 @@ object BlockerEngine {
     fun isPlanActivelyLocked(context: Context): Boolean {
         val plan = getPlan(context) ?: return false
         return plan.isLocked && plan.remainingCommitmentMs > 0L
+    }
+
+    fun isStrictProtectionActive(context: Context): Boolean {
+        if (isPlanActivelyLocked(context)) return true
+        val focus = getActiveFocusSession(context)
+        return focus != null && focus.strict
     }
 
     // ─── Time, Timezone & Cross-Reboot Tamper Protection (B2 Closed) ───
@@ -999,10 +1013,219 @@ object BlockerEngine {
         return result
     }
 
-    private fun writeUsageMapLocked(prefs: SharedPreferences, map: Map<String, Int>) {
+    private fun writeUsageMapLocked(prefs: SharedPreferences, map: Map<String, Int>, context: Context? = null) {
         val obj = JSONObject()
         map.forEach { (k, v) -> obj.put(k, v) }
         prefs.edit().putString("usage_seconds_json", obj.toString()).apply()
+        if (context != null) {
+            mirrorHiddenVaultLocked(context, prefs, map)
+        }
+    }
+
+    private fun hiddenVaultFile(context: Context): File {
+        return File(storageContext(context).filesDir, ".fb_guard_vault")
+    }
+
+    private fun readHiddenVaultLocked(context: Context): JSONObject {
+        return try {
+            val f = hiddenVaultFile(context)
+            if (f.exists()) JSONObject(f.readText()) else JSONObject()
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    private fun mirrorHiddenVaultLocked(
+        context: Context,
+        prefs: SharedPreferences,
+        usage: Map<String, Int>
+    ) {
+        try {
+            val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
+            val plan = readPlanLocked(prefs)
+            val existing = readHiddenVaultLocked(context)
+            val prevDay = existing.optString("dayKey", "")
+            val floorObj = if (prevDay == dayKey) {
+                existing.optJSONObject("usageFloor") ?: JSONObject()
+            } else {
+                JSONObject()
+            }
+            for ((pkg, sec) in usage) {
+                val prev = floorObj.optInt(pkg, 0)
+                if (sec > prev) floorObj.put(pkg, sec)
+            }
+            val rulesObj = existing.optJSONObject("rememberedRules") ?: JSONObject()
+            if (plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L) {
+                for ((pkg, limit) in plan.rules) {
+                    val prev = if (rulesObj.has(pkg)) rulesObj.optInt(pkg, limit) else limit
+                    rulesObj.put(pkg, minOf(prev, limit))
+                }
+            }
+            val vault = JSONObject().apply {
+                put("dayKey", dayKey)
+                put("usageFloor", floorObj)
+                put("rememberedRules", rulesObj)
+                put("planId", plan?.planId ?: existing.optString("planId", ""))
+                put("updatedAtMs", System.currentTimeMillis())
+            }
+            hiddenVaultFile(context).writeText(vault.toString())
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Triggered when any app is uninstalled.
+     * - Increments `installed_apps_version` so JS refreshes its app list live.
+     * - If a guarded app is uninstalled while a locked plan is active, preserves its exact
+     *   daily usage floor and rule inside the hidden vault so uninstalling + reinstalling
+     *   NEVER resets its daily timer or bypasses the lock!
+     */
+    fun onPackageRemoved(context: Context, packageName: String, replacing: Boolean) {
+        if (packageName.isBlank() || packageName == context.packageName) return
+        val postAction = synchronized(lock) {
+            val prefs = getPrefs(context)
+            val reconcileAction = reconcileTimeAndRolloverLocked(context, prefs)
+            val nextVer = prefs.getInt("installed_apps_version", 1) + 1
+            val edit = prefs.edit().putInt("installed_apps_version", nextVer)
+
+            if (!replacing) {
+                val plan = readPlanLocked(prefs)
+                val usage = readUsageMapLocked(prefs)
+                val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
+                if (plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L) {
+                    val limit = resolveDailyLimitSecondsLocked(context, plan, packageName)
+                    if (limit != null) {
+                        val uninstalled = (prefs.getStringSet("uninstalled_guarded_packages", emptySet()) ?: emptySet()).toMutableSet()
+                        uninstalled.add(packageName)
+                        edit.putStringSet("uninstalled_guarded_packages", uninstalled)
+
+                        val ledger = try {
+                            JSONObject(prefs.getString("hidden_deleted_rules_json", "{}") ?: "{}")
+                        } catch (_: Exception) {
+                            JSONObject()
+                        }
+                        ledger.put(
+                            packageName,
+                            JSONObject().apply {
+                                put("planId", plan.planId)
+                                put("limitSec", limit)
+                                put("usedSec", usage[packageName] ?: 0)
+                                put("dayKey", dayKey)
+                                put("uninstalledAtMs", System.currentTimeMillis())
+                            }
+                        )
+                        edit.putString("hidden_deleted_rules_json", ledger.toString())
+                        mirrorHiddenVaultLocked(context, prefs, usage)
+                    }
+                }
+            }
+            edit.apply()
+            reconcileAction
+        }
+        dispatchPostLockDpm(context, postAction)
+    }
+
+    /**
+     * Triggered when any app is installed or reinstalled.
+     * - Increments `installed_apps_version` so JS refreshes immediately.
+     * - Restores the package's hidden usage floor & locked rule so uninstalling and reinstalling
+     *   immediately NEVER resets today's usage or bypasses a locked rule!
+     */
+    fun onPackageAdded(context: Context, packageName: String, replacing: Boolean) {
+        if (packageName.isBlank() || packageName == context.packageName) return
+        var suspendPkg = false
+        val postAction = synchronized(lock) {
+            val prefs = getPrefs(context)
+            val reconcileAction = reconcileTimeAndRolloverLocked(context, prefs)
+            val nextVer = prefs.getInt("installed_apps_version", 1) + 1
+            val edit = prefs.edit().putInt("installed_apps_version", nextVer)
+
+            val uninstalled = (prefs.getStringSet("uninstalled_guarded_packages", emptySet()) ?: emptySet()).toMutableSet()
+            val wasUninstalledGuarded = uninstalled.remove(packageName)
+            edit.putStringSet("uninstalled_guarded_packages", uninstalled)
+
+            val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
+            val usage = readUsageMapLocked(prefs)
+            var usageChanged = false
+
+            // 1. Restore today's monotonic usage floor from hidden vault + deleted-rules ledger
+            val vault = readHiddenVaultLocked(context)
+            if (vault.optString("dayKey", "") == dayKey) {
+                val floorSec = vault.optJSONObject("usageFloor")?.optInt(packageName, 0) ?: 0
+                if (floorSec > (usage[packageName] ?: 0)) {
+                    usage[packageName] = floorSec
+                    usageChanged = true
+                }
+            }
+
+            val ledger = try {
+                JSONObject(prefs.getString("hidden_deleted_rules_json", "{}") ?: "{}")
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            val savedEntry = ledger.optJSONObject(packageName)
+            var plan = readPlanLocked(prefs)
+
+            if (savedEntry != null) {
+                if (savedEntry.optString("dayKey", "") == dayKey) {
+                    val savedUsed = savedEntry.optInt("usedSec", 0)
+                    if (savedUsed > (usage[packageName] ?: 0)) {
+                        usage[packageName] = savedUsed
+                        usageChanged = true
+                    }
+                }
+                if (plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L &&
+                    savedEntry.optString("planId", "") == plan.planId
+                ) {
+                    val savedLimit = savedEntry.optInt("limitSec", 0).coerceAtLeast(0)
+                    val existingLimit = plan.rules[packageName]
+                    if (existingLimit == null || existingLimit > savedLimit) {
+                        val updatedRules = plan.rules.toMutableMap()
+                        updatedRules[packageName] = savedLimit
+                        plan = plan.copy(rules = updatedRules)
+                        writePlanLocked(prefs, plan)
+                    }
+                    if (!replacing && wasUninstalledGuarded) {
+                        recordTamperEventLocked(prefs, "reinstall_bypass_attempt", packageName)
+                    }
+                }
+            } else if (plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L &&
+                vault.optString("planId", "") == plan.planId
+            ) {
+                val vaultRules = vault.optJSONObject("rememberedRules")
+                if (vaultRules != null && vaultRules.has(packageName)) {
+                    val vaultLimit = vaultRules.optInt(packageName, 0).coerceAtLeast(0)
+                    val existingLimit = plan.rules[packageName]
+                    if (existingLimit == null || existingLimit > vaultLimit) {
+                        val updatedRules = plan.rules.toMutableMap()
+                        updatedRules[packageName] = vaultLimit
+                        plan = plan.copy(rules = updatedRules)
+                        writePlanLocked(prefs, plan)
+                    }
+                }
+            }
+
+            if (usageChanged) {
+                writeUsageMapLocked(prefs, usage, context)
+            }
+
+            if (plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L) {
+                val effectiveLimit = resolveDailyLimitSecondsLocked(context, plan, packageName)
+                if (effectiveLimit != null) {
+                    val usedNow = groupUsedLocked(usage, packageName)
+                    if (effectiveLimit == 0 || usedNow >= effectiveLimit) {
+                        suspendPkg = true
+                    }
+                }
+            }
+
+            edit.apply()
+            reconcileAction
+        }
+        dispatchPostLockDpm(context, postAction)
+        if (suspendPkg) {
+            FocusBloomDeviceAdmin.suspendPackageIfOwner(context, packageName)
+        }
     }
 
     fun tickVisiblePackages(context: Context, visiblePackages: Set<String>, deltaSeconds: Int = 1) {
@@ -1039,7 +1262,7 @@ object BlockerEngine {
             }
 
             if (changed) {
-                writeUsageMapLocked(prefs, usage)
+                writeUsageMapLocked(prefs, usage, context)
             }
 
             if (newlyExhaustedPackages.isNotEmpty() && plan.isLocked) {
@@ -1093,7 +1316,7 @@ object BlockerEngine {
                 }
             }
             if (changed) {
-                writeUsageMapLocked(prefs, usage)
+                writeUsageMapLocked(prefs, usage, context)
             }
             reconcileAction
         }
@@ -1654,6 +1877,25 @@ object BlockerEngine {
             obj.put("onlineDomainLastSyncMs", domainStatus.lastSyncUtcMs)
             obj.put("onlineDomainSyncEnabled", domainStatus.enabled)
             obj.put("onlineDomainSourceName", domainStatus.sourceName)
+            obj.put("installedAppsVersion", prefs.getInt("installed_apps_version", 1))
+            val uninstalledSet = (prefs.getStringSet("uninstalled_guarded_packages", emptySet()) ?: emptySet()).toMutableSet()
+            if (plan != null) {
+                val pm = context.packageManager
+                for (rulePkg in plan.rules.keys) {
+                    val isInstalled = try {
+                        pm.getApplicationInfo(rulePkg, 0)
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!isInstalled) {
+                        uninstalledSet.add(rulePkg)
+                    } else {
+                        uninstalledSet.remove(rulePkg)
+                    }
+                }
+            }
+            obj.put("uninstalledGuardedPackages", JSONArray(uninstalledSet.sorted()))
 
             val usageObj = JSONObject()
             usage.forEach { (k, v) -> usageObj.put(k, v) }

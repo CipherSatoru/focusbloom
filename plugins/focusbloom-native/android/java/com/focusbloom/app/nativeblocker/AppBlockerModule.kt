@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.AppOpsManager
 import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -14,6 +15,7 @@ import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
+import android.os.Bundle
 import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
@@ -128,11 +130,41 @@ class AppBlockerModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun openUsageAccessSettings(promise: Promise) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val direct = Intent(
+                    Settings.ACTION_USAGE_ACCESS_SETTINGS,
+                    Uri.parse("package:${reactContext.packageName}")
+                ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                reactContext.startActivity(direct)
+                promise.resolve(true)
+                return
+            } catch (_: Exception) {
+            }
+        }
         openSettingsIntent(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS), promise)
     }
 
     @ReactMethod
     fun openAccessibilitySettings(promise: Promise) {
+        try {
+            val componentStr = ComponentName(
+                reactContext.packageName,
+                AppBlockerService::class.java.name
+            ).flattenToString()
+            val args = Bundle().apply {
+                putString(":settings:fragment_args_key", componentStr)
+            }
+            val direct = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                putExtra(":settings:fragment_args_key", componentStr)
+                putExtra(":settings:show_fragment_args", args)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            reactContext.startActivity(direct)
+            promise.resolve(true)
+            return
+        } catch (_: Exception) {
+        }
         openSettingsIntent(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), promise)
     }
 
@@ -147,6 +179,19 @@ class AppBlockerModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun openNotificationAccessSettings(promise: Promise) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val cn = ComponentName(reactContext, FocusBloomNotificationListener::class.java)
+                val direct = Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, cn.flattenToString())
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                reactContext.startActivity(direct)
+                promise.resolve(true)
+                return
+            } catch (_: Exception) {
+            }
+        }
         openSettingsIntent(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS), promise)
     }
 
@@ -210,10 +255,10 @@ class AppBlockerModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod
     fun deactivateDeviceAdmin(promise: Promise) {
         try {
-            if (BlockerEngine.isPlanActivelyLocked(reactContext)) {
+            if (BlockerEngine.isStrictProtectionActive(reactContext)) {
                 val res = Arguments.createMap().apply {
                     putBoolean("success", false)
-                    putString("message", "Uninstall Guard stays locked until your active commitment finishes.")
+                    putString("message", "Uninstall Guard stays locked until your active plan or strict focus session finishes.")
                 }
                 promise.resolve(res)
                 return
@@ -380,6 +425,27 @@ class AppBlockerModule(private val reactContext: ReactApplicationContext) :
 
             val lockPlan = obj.optBoolean("isLocked", false)
             val dnsEnabled = obj.optBoolean("networkDnsShieldEnabled", false)
+
+            // Native defense-in-depth: refuse locking a brand-new strict plan unless ALL 5 core protections are active!
+            if (lockPlan && !BlockerEngine.isPlanActivelyLocked(reactContext)) {
+                val allCoreReady = FocusBloomDeviceAdmin.isAdminActive(reactContext) &&
+                    hasUsageAccess() &&
+                    hasOverlayPermission() &&
+                    isAccessibilitySettingEnabled() &&
+                    isAccessibilityBound() &&
+                    isBatteryOptimizationExempt()
+                if (!allCoreReady) {
+                    val res = Arguments.createMap().apply {
+                        putBoolean("success", false)
+                        putString(
+                            "message",
+                            "Enable all 5 core protections (Uninstall Guard, Focus Shield, Usage Access, Block Screen, and Background Protection) before locking a strict plan."
+                        )
+                    }
+                    promise.resolve(res)
+                    return
+                }
+            }
 
             val (ok, msg) = BlockerEngine.commitOrUpdatePlan(
                 context = reactContext,

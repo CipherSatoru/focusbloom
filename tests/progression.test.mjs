@@ -79,7 +79,7 @@ test('computeShieldLevel classifies all 4 tiers accurately', () => {
 
   assert.equal(computeShieldLevel({ ...basePerms, usageAccess: true }).level, 'setup');
   assert.equal(
-    computeShieldLevel({ ...basePerms, usageAccess: true, accessibility: true }).level,
+    computeShieldLevel({ ...basePerms, usageAccess: true, accessibility: true, overlay: true }).level,
     'standard'
   );
   assert.equal(
@@ -89,6 +89,7 @@ test('computeShieldLevel classifies all 4 tiers accurately', () => {
       accessibility: true,
       overlay: true,
       deviceAdmin: true,
+      batteryOptimizationExempt: true,
     }).level,
     'strict'
   );
@@ -99,6 +100,7 @@ test('computeShieldLevel classifies all 4 tiers accurately', () => {
       accessibility: true,
       overlay: true,
       deviceAdmin: true,
+      batteryOptimizationExempt: true,
       deviceOwner: true,
     }).level,
     'computer_proof'
@@ -248,11 +250,20 @@ test('Native modules enforce Device Admin result, precision tamper/browser guard
   assert.ok(adminXml.includes('<force-lock />'), 'device_admin.xml must include <force-lock /> for OEM compatibility');
   assert.ok(serviceKt.includes('isRunningAppsSheetText'), 'Must guard OEM Running Apps / Active Apps bottom sheets');
   assert.ok(serviceKt.includes('com.transsion.XOSLauncher'), 'Must monitor Transsion HiOS/XOS launcher Recents');
+  assert.ok(serviceKt.includes('checkSettingsClickTamper'), 'Settings click guard must block tapping FocusBloom in Accessibility/permissions while locked');
+  assert.ok(serviceKt.includes('isMultiAppListHeader'), 'Settings guard must keep multi-app lists and other Accessibility apps usable');
   assert.ok(serviceKt.includes('isStrictUrlBar'), 'Browser scanner must strictly inspect URL bar nodes');
   assert.ok(serviceKt.includes('hasOtherAppDetailHeader'), 'Settings guard must never block other apps');
   assert.ok(watchdogKt.includes('runUsageStatsFallbackEnforcement'), 'Watchdog must enforce blocking via UsageStats when Accessibility is unbound');
+  assert.ok(watchdogKt.includes('ACTION_PACKAGE_REMOVED'), 'Watchdog must track app uninstalls live');
+  const engineKt = fs.readFileSync(path.join(nativeDir, 'BlockerEngine.kt'), 'utf8');
+  assert.ok(engineKt.includes('.fb_guard_vault'), 'Hidden guard vault must persist daily usage floor & locked rules across uninstall/reinstall');
+  assert.ok(engineKt.includes('onPackageRemoved') && engineKt.includes('onPackageAdded'), 'BlockerEngine must handle package remove/reinstall lifecycle');
   assert.ok(catalogKt.includes('EDUCATIONAL_ALLOWLIST_DOMAINS'), 'Educational sites allowlist must exist');
   assert.ok(updaterKt.includes('checkAndPrepareAutoUpdateAsync'), 'Auto-update background worker must exist');
+  assert.ok(updaterKt.includes('MAX_VERSION_GRACE_MS'), 'Updater must enforce 14-day old-version expiry');
+  assert.ok(updaterKt.includes('getUpdateExpiryStatus'), 'Updater must expose offline-capable expiry check');
+  assert.ok(updaterKt.includes('allowRollback'), 'Updater must support verified latest-release rollbacks');
 });
 
 test('UI screens contain zero raw emojis as UI chrome and complete light/dark theme tokens', () => {
@@ -268,6 +279,8 @@ test('UI screens contain zero raw emojis as UI chrome and complete light/dark th
     'components/BottomNav.tsx',
     'components/OnboardingGuide.tsx',
     'components/RestrictedSettingsGuideModal.tsx',
+    'components/SetupWizardModal.tsx',
+    'components/MandatoryUpdateGate.tsx',
   ];
   const emojiRegex = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
   for (const f of files) {
@@ -279,6 +292,7 @@ test('UI screens contain zero raw emojis as UI chrome and complete light/dark th
   assert.ok(tabsLayout.includes('detachInactiveScreens={false}'), 'Tabs layout must keep scenes attached to prevent Android flash');
   const planScreen = fs.readFileSync(path.resolve('app/(tabs)/plan.tsx'), 'utf8');
   assert.ok(planScreen.includes('pickerCustomPkg'), 'Select Apps modal must support inline Custom time picker');
+  assert.ok(planScreen.includes('hasAllCoreProtections'), 'Plan screen must require all core protections before locking');
 });
 
 test('JS-to-Kotlin @ReactMethod bridge contract has zero mismatched method names', () => {

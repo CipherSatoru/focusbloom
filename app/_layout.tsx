@@ -7,6 +7,8 @@ import { useStore } from '@/store';
 import { AppDrawer } from '@/components/AppDrawer';
 import { OnboardingGuide } from '@/components/OnboardingGuide';
 import { RestrictedSettingsGuideModal } from '@/components/RestrictedSettingsGuideModal';
+import { SetupWizardModal } from '@/components/SetupWizardModal';
+import { MandatoryUpdateGate } from '@/components/MandatoryUpdateGate';
 
 function RootNavigator() {
   const { colors } = useTheme();
@@ -23,14 +25,16 @@ function RootNavigator() {
 
   useEffect(() => {
     hydrateFromNative();
-    loadInstalledApps();
-    // Silently check and stage updates in background (never auto-pops OS installer in a loop)
+    loadInstalledApps(false);
+    // Silently check and stage updates in background (60-min client cooldown; never auto-pops OS installer)
     checkUpdates(true).catch(() => {});
     runBackgroundAutoUpdateCheck().catch(() => {});
 
     const sub = AppState.addEventListener('change', (nextState) => {
       if (appStateRef.current.match(/inactive|background/) && nextState === 'active') {
         hydrateFromNative();
+        loadInstalledApps(false).catch(() => {});
+        checkUpdates(true).catch(() => {});
         runBackgroundAutoUpdateCheck().catch(() => {});
       }
       appStateRef.current = nextState;
@@ -46,11 +50,23 @@ function RootNavigator() {
       sub.remove();
       clearInterval(interval);
     };
-  }, [hydrateFromNative, loadInstalledApps, checkUpdates, runBackgroundAutoUpdateCheck]);
+  }, [
+    hydrateFromNative,
+    loadInstalledApps,
+    checkUpdates,
+    runBackgroundAutoUpdateCheck,
+  ]);
+
+  const pushingAlarmRef = useRef(false);
 
   useEffect(() => {
     if (ringingAlarm?.active && pathname !== '/alarm-ring') {
-      router.push('/alarm-ring');
+      if (!pushingAlarmRef.current) {
+        pushingAlarmRef.current = true;
+        router.push('/alarm-ring');
+      }
+    } else {
+      pushingAlarmRef.current = false;
     }
   }, [ringingAlarm?.active, pathname, router]);
 
@@ -65,14 +81,16 @@ function RootNavigator() {
       >
         <Stack.Screen name="(tabs)" options={{ animation: 'none' }} />
         <Stack.Screen name="settings" options={{ animation: 'slide_from_right' }} />
-        <Stack.Screen name="alarm-ring" options={{ gestureEnabled: false, animation: 'fade' }} />
+        <Stack.Screen name="alarm-ring" options={{ gestureEnabled: false, animation: 'none' }} />
       </Stack>
       <AppDrawer />
       <OnboardingGuide />
+      <SetupWizardModal />
       <RestrictedSettingsGuideModal
         visible={restrictedGuideOpen}
         onClose={() => setRestrictedGuideOpen(false)}
       />
+      <MandatoryUpdateGate />
     </View>
   );
 }

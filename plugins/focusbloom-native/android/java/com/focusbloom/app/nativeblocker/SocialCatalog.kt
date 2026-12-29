@@ -242,6 +242,10 @@ object SocialCatalog {
             lowerPkg.startsWith("com.sec.android.app.sbrowser.webapk") ||
             lowerPkg.contains(".twa.")
 
+        if (isWebApk && (lowerLabel == "x" || lowerLabel == "x (twitter)")) {
+            return true
+        }
+
         for (entry in ENTRIES) {
             for (kw in entry.labelKeywords) {
                 if (lowerPkg.contains(kw)) return true

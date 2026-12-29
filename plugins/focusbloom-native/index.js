@@ -286,6 +286,15 @@ const withFocusBloomNative = (config) => {
             { $: { 'android:name': 'com.htc.intent.action.QUICKBOOT_POWERON' } },
           ],
         },
+        {
+          action: [
+            { $: { 'android:name': 'android.intent.action.PACKAGE_ADDED' } },
+            { $: { 'android:name': 'android.intent.action.PACKAGE_REMOVED' } },
+            { $: { 'android:name': 'android.intent.action.PACKAGE_FULLY_REMOVED' } },
+            { $: { 'android:name': 'android.intent.action.PACKAGE_REPLACED' } },
+          ],
+          data: [{ $: { 'android:scheme': 'package' } }],
+        },
       ],
     });
 

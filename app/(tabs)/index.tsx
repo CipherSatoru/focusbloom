@@ -32,6 +32,7 @@ import {
 } from '@/components/icons/Icons';
 import { useStore } from '@/store';
 import {
+  DEFAULT_SOCIAL_APPS,
   computeLevelFromXp,
   computePlanProgress,
   computeShieldLevel,
@@ -55,15 +56,18 @@ export default function HomeScreen() {
   const permissions = useStore((s) => s.permissions);
   const installedApps = useStore((s) => s.installedApps);
   const updateInfo = useStore((s) => s.updateInfo);
+  const updateExpiry = useStore((s) => s.updateExpiry);
   const autoUpdateStatus = useStore((s) => s.autoUpdateStatus);
   const hydrateFromNative = useStore((s) => s.hydrateFromNative);
+  const loadInstalledApps = useStore((s) => s.loadInstalledApps);
   const setGuideModalOpen = useStore((s) => s.setGuideModalOpen);
+  const openSetupWizard = useStore((s) => s.openSetupWizard);
   const [manualRefreshing, setManualRefreshing] = useState(false);
 
   const handleManualRefresh = async () => {
     setManualRefreshing(true);
     try {
-      await hydrateFromNative();
+      await Promise.all([hydrateFromNative(), loadInstalledApps(true)]);
     } finally {
       setManualRefreshing(false);
     }
@@ -94,20 +98,39 @@ export default function HomeScreen() {
     return map;
   }, [installedApps]);
 
+  const defaultSocialNames = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const a of DEFAULT_SOCIAL_APPS) {
+      map[a.packageName] = a.name;
+    }
+    return map;
+  }, []);
+
   const activeRuleEntries = useMemo(() => {
     if (!plan) return [];
+    const uninstalledSet = new Set(snapshot.uninstalledGuardedPackages || []);
     return Object.entries(plan.rules).map(([pkg, limitSec]) => {
       const usedSec = snapshot.usageSecondsToday[pkg] || 0;
       const meta = installedByPkg[pkg];
+      const isUninstalled =
+        uninstalledSet.has(pkg) || (installedApps.length > 0 && !meta);
       return {
         packageName: pkg,
-        name: meta?.name || pkg.split('.').pop() || pkg,
+        name: meta?.name || defaultSocialNames[pkg] || pkg.split('.').pop() || pkg,
         icon: meta?.icon || null,
         limitSec,
         usedSec,
+        isUninstalled,
       };
     });
-  }, [plan, snapshot.usageSecondsToday, installedByPkg]);
+  }, [
+    plan,
+    snapshot.usageSecondsToday,
+    snapshot.uninstalledGuardedPackages,
+    installedByPkg,
+    defaultSocialNames,
+    installedApps.length,
+  ]);
 
   const greeting = useMemo(() => {
     const h = new Date().getHours();
@@ -150,6 +173,15 @@ export default function HomeScreen() {
   };
 
   const estimatedSavedMins = (snapshot.blockedAttemptsToday || 0) * 3;
+  const showUnifiedUpdateBanner =
+    !updateExpiry?.expired &&
+    Boolean(autoUpdateStatus.hasReadyApk || updateInfo?.updateAvailable || updateExpiry?.hasPendingUpdate);
+  const bannerIsRollback = Boolean(updateInfo?.isRollback || updateExpiry?.isRollback);
+  const bannerTargetVersion =
+    (autoUpdateStatus.hasReadyApk ? autoUpdateStatus.readyVersionName : '') ||
+    updateInfo?.latestVersion ||
+    updateExpiry?.targetVersion ||
+    '';
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.background }]}>
@@ -180,7 +212,7 @@ export default function HomeScreen() {
                 },
               ]}
             >
-              {shield.level === 'setup' ? `${shield.activeCount}/4` : shield.label}
+              {shield.level === 'setup' ? `${shield.activeCount}/${shield.totalCore}` : shield.label}
             </Text>
           </TouchableOpacity>
         }
@@ -194,7 +226,7 @@ export default function HomeScreen() {
           {
             id: 'shields',
             label: 'Protection & Permissions',
-            subtitle: `${shield.activeCount}/4 core shields active`,
+            subtitle: `${shield.activeCount}/${shield.totalCore} core shields active`,
             onPress: () => router.push('/settings'),
           },
           {
@@ -235,8 +267,8 @@ export default function HomeScreen() {
           </Text>
         </View>
 
-        {/* Auto-Update Ready Banner */}
-        {(autoUpdateStatus.hasReadyApk || updateInfo?.updateAvailable) && (
+        {/* Single Unified Update / Rollback / 14-Day Grace Banner */}
+        {showUnifiedUpdateBanner && (
           <TouchableOpacity
             onPress={handleInstallReadyUpdate}
             activeOpacity={0.8}
@@ -246,13 +278,21 @@ export default function HomeScreen() {
             <View style={{ flex: 1 }}>
               <Text style={[styles.bannerTitle, { color: colors.primaryText }]}>
                 {autoUpdateStatus.hasReadyApk
-                  ? `FocusBloom v${autoUpdateStatus.readyVersionName} downloaded`
-                  : `FocusBloom v${updateInfo?.latestVersion} available`}
+                  ? bannerIsRollback
+                    ? `Stable Rollback v${bannerTargetVersion} ready`
+                    : `FocusBloom v${bannerTargetVersion} downloaded`
+                  : bannerIsRollback
+                    ? `Stable Rollback v${bannerTargetVersion} available`
+                    : `FocusBloom v${bannerTargetVersion} available`}
               </Text>
               <Text style={[styles.bannerSub, { color: colors.textSecondary }]}>
                 {autoUpdateStatus.hasReadyApk
-                  ? 'Verified and ready — tap to install now.'
-                  : 'Tap to download and install automatically.'}
+                  ? updateExpiry?.hasPendingUpdate
+                    ? `Verified & ready — tap to install (${updateExpiry.daysRemaining}d grace left).`
+                    : 'Verified and ready — tap to install now.'
+                  : updateExpiry?.hasPendingUpdate
+                    ? `Tap to install within ${updateExpiry.daysRemaining}d before this version expires.`
+                    : 'Tap to download and install automatically.'}
               </Text>
             </View>
             <ChevronRightIcon size={16} color={colors.primaryText} />
@@ -298,22 +338,43 @@ export default function HomeScreen() {
           </Card>
         )}
 
-        {/* Shield Setup Prompt (only shown when core shields are missing) */}
-        {shield.level === 'setup' && !permissions.accessibilityNeedsRebind && (
-          <Card variant="accent" padding="md" style={styles.gap}>
-            <View style={styles.rowBetween}>
-              <View style={{ flex: 1, marginRight: 10 }}>
-                <Text style={[styles.cardTitle, { color: colors.primaryText }]}>
-                  Finish Shield Setup ({shield.activeCount}/4)
-                </Text>
-                <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 3 }]}>
-                  Enable Accessibility, Usage Access, Overlay, and Uninstall Guard (greys out Uninstall) so limits stay airtight.
-                </Text>
+        {/* Guided Shield Setup Prompt (shown whenever any of the 5 core protections are off) */}
+        {(!permissions.deviceAdmin ||
+          !permissions.usageAccess ||
+          !permissions.overlay ||
+          !permissions.accessibility ||
+          !permissions.batteryOptimizationExempt) &&
+          !permissions.accessibilityNeedsRebind && (
+            <Card variant="accent" padding="md" style={styles.gap}>
+              <View style={styles.rowBetween}>
+                <View style={{ flex: 1, marginRight: 10 }}>
+                  <Text style={[styles.cardTitle, { color: colors.primaryText }]}>
+                    Quick Setup (
+                    {[
+                      permissions.deviceAdmin,
+                      permissions.usageAccess,
+                      permissions.overlay,
+                      permissions.accessibility,
+                      permissions.batteryOptimizationExempt,
+                    ].filter(Boolean).length}
+                    /5 ready)
+                  </Text>
+                  <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 3 }]}>
+                    Step-by-step guided setup opens each toggle directly—no hunting through Settings.
+                  </Text>
+                </View>
+                <Button
+                  title="Start Setup"
+                  size="sm"
+                  onPress={() =>
+                    openSetupWizard(
+                      'Enable all 5 protections so FocusBloom can enforce strict plans and block uninstalling.'
+                    )
+                  }
+                />
               </View>
-              <Button title="Set Up" size="sm" onPress={() => router.push('/settings')} />
-            </View>
-          </Card>
-        )}
+            </Card>
+          )}
 
         {/* Visual Locked Commitment Plan Progress Bar & Live Timer */}
         {isLocked && plan && planProgress ? (
@@ -542,9 +603,15 @@ export default function HomeScreen() {
                       />
                     </View>
                     <Text style={[styles.microSub, { color: colors.textMuted }]}>
-                      {isBlocked
-                        ? 'Strictly blocked today'
-                        : `${formatDurationShort(item.usedSec)} used of ${formatMinutesLabel(Math.round(item.limitSec / 60))}`}
+                      {item.isUninstalled
+                        ? isBlocked
+                          ? 'Uninstalled · Still blocked if reinstalled'
+                          : item.usedSec > 0
+                            ? `Uninstalled · ${formatDurationShort(item.usedSec)} used remembered if reinstalled`
+                            : 'Uninstalled · Limit & usage remembered if reinstalled'
+                        : isBlocked
+                          ? 'Strictly blocked today'
+                          : `${formatDurationShort(item.usedSec)} used of ${formatMinutesLabel(Math.round(item.limitSec / 60))}`}
                     </Text>
                   </View>
                 </View>

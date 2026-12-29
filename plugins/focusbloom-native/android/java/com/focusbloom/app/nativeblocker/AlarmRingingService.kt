@@ -67,12 +67,19 @@ class AlarmRingingService : Service() {
         }
 
         fun stopRinging(context: Context) {
-            if (!isRunning) return
-            try {
-                val intent = Intent(context.applicationContext, AlarmRingingService::class.java).apply {
-                    action = ACTION_STOP
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, AlarmRingingService::class.java).apply {
+                action = ACTION_STOP
+            }
+            if (isRunning) {
+                try {
+                    appCtx.startService(intent)
+                    return
+                } catch (_: Exception) {
                 }
-                context.applicationContext.startService(intent)
+            }
+            try {
+                appCtx.stopService(Intent(appCtx, AlarmRingingService::class.java))
             } catch (_: Exception) {
             }
         }
@@ -326,7 +333,7 @@ class AlarmRingingService : Service() {
         try {
             if (wakeLock == null) {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FocusBlossom::AlarmWakeLock").apply {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FocusBloom::AlarmWakeLock").apply {
                     acquire(15 * 60 * 1000L)
                 }
             }

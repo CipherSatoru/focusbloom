@@ -10,6 +10,7 @@ import type {
   StudyPingConfig,
   UpdateCheckResult,
   UpdateDownloadProgress,
+  UpdateExpiryStatus,
   WakeAlarm,
 } from '@/types';
 
@@ -480,9 +481,27 @@ export async function openExactAlarmSettings(): Promise<boolean> {
 
 export async function getCurrentAppVersion(): Promise<{ versionName: string; versionCode: number }> {
   if (!isAndroidNative || !AppUpdater) {
-    return { versionName: '2.2.1', versionCode: 6 };
+    return { versionName: '2.3.0', versionCode: 7 };
   }
   return AppUpdater.getCurrentVersion();
+}
+
+export async function getUpdateExpiryStatus(): Promise<UpdateExpiryStatus> {
+  if (!isAndroidNative || !AppUpdater?.getUpdateExpiryStatus) {
+    return {
+      hasPendingUpdate: false,
+      expired: false,
+      isRollback: false,
+      targetVersion: '',
+      targetVersionCode: -1,
+      daysRemaining: 14,
+      msRemaining: 14 * 86_400_000,
+      currentVersion: '2.3.0',
+      currentVersionCode: 7,
+      canInstallNow: true,
+    };
+  }
+  return AppUpdater.getUpdateExpiryStatus();
 }
 
 export async function checkForAppUpdates(): Promise<UpdateCheckResult> {
@@ -490,8 +509,12 @@ export async function checkForAppUpdates(): Promise<UpdateCheckResult> {
     return {
       checked: true,
       updateAvailable: false,
-      currentVersion: '2.2.1',
-      latestVersion: '2.2.1',
+      isRollback: false,
+      mandatoryExpired: false,
+      daysUntilMandatory: 14,
+      requiresManualDowngrade: false,
+      currentVersion: '2.3.0',
+      latestVersion: '2.3.0',
       apkSizeBytes: 0,
       releaseNotes: '',
       hasChecksum: true,
@@ -506,10 +529,16 @@ export async function checkForAppUpdates(): Promise<UpdateCheckResult> {
 export async function downloadAndInstallUpdate(): Promise<{
   success: boolean;
   needsInstallPermission: boolean;
+  requiresManualRollback?: boolean;
   message: string;
 }> {
   if (!isAndroidNative || !AppUpdater) {
-    return { success: false, needsInstallPermission: false, message: 'Only available on Android.' };
+    return {
+      success: false,
+      needsInstallPermission: false,
+      requiresManualRollback: false,
+      message: 'Only available on Android.',
+    };
   }
   return AppUpdater.downloadAndInstallUpdate();
 }

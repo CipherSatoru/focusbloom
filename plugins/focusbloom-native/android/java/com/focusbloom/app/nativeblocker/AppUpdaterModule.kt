@@ -23,8 +23,12 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.Executors
+import kotlin.math.ceil
+import kotlin.math.max
 
 /**
  * AppUpdaterModule — Hardened native in-app APK self-updater.
@@ -53,6 +57,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         private const val AUTO_UPDATE_NOTIF_ID = 4208
         private const val AUTO_UPDATE_PREFS = "focusbloom_auto_update_v1"
         private const val AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
+        private const val MAX_VERSION_GRACE_MS = 14L * 24L * 60L * 60L * 1000L // 2 weeks max on old version
 
         private val ALLOWED_REDIRECT_HOSTS = setOf(
             "github.com",
@@ -64,6 +69,116 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
 
         @Volatile
         private var autoUpdateInFlight = false
+
+        data class ExpiryState(
+            val hasPendingUpdate: Boolean,
+            val expired: Boolean,
+            val isRollback: Boolean,
+            val targetVersion: String,
+            val targetCode: Long,
+            val daysRemaining: Int,
+            val msRemaining: Long
+        )
+
+        private fun parseIso8601UtcMs(iso: String?): Long {
+            if (iso.isNullOrBlank()) return 0L
+            val patterns = listOf(
+                "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"
+            )
+            for (p in patterns) {
+                try {
+                    val sdf = SimpleDateFormat(p, Locale.US).apply {
+                        timeZone = TimeZone.getTimeZone("UTC")
+                    }
+                    val parsed = sdf.parse(iso.trim())?.time ?: 0L
+                    if (parsed > 1_700_000_000_000L) return parsed
+                } catch (_: Exception) {
+                }
+            }
+            return 0L
+        }
+
+        private fun recordUpdateAvailabilityStatic(
+            ctx: Context,
+            installedCode: Long,
+            targetVersion: String,
+            targetCode: Long?,
+            isRollback: Boolean,
+            publishedAtMs: Long
+        ) {
+            val prefs = ctx.applicationContext.getSharedPreferences(AUTO_UPDATE_PREFS, Context.MODE_PRIVATE)
+            val trustedNow = BlockerEngine.getTrustedTimeTuple(ctx).first
+            val firstSeenKey = "first_seen_update_for_code_$installedCode"
+            val existingFirstSeen = prefs.getLong(firstSeenKey, 0L)
+            val firstSeen = if (existingFirstSeen > 0L) minOf(existingFirstSeen, trustedNow) else trustedNow
+
+            val validPublished = if (publishedAtMs > 1_700_000_000_000L && publishedAtMs <= trustedNow + 86_400_000L) {
+                publishedAtMs
+            } else {
+                0L
+            }
+            // For rollbacks, never anchor expiry to a historical release date > 24h before firstSeen (prevents Day-0 instant lockout!)
+            val refMs = when {
+                isRollback -> firstSeen
+                validPublished > 0L -> minOf(validPublished, firstSeen)
+                else -> firstSeen
+            }
+            val prevRef = prefs.getLong("pending_reference_ms_for_$installedCode", 0L)
+            val earliestRef = if (prevRef > 0L) minOf(prevRef, refMs) else refMs
+
+            prefs.edit()
+                .putLong("pending_for_installed_code", installedCode)
+                .putString("pending_target_version", targetVersion)
+                .putLong("pending_target_code", targetCode ?: -1L)
+                .putBoolean("pending_is_rollback", isRollback)
+                .putLong(firstSeenKey, firstSeen)
+                .putLong("pending_reference_ms_for_$installedCode", earliestRef)
+                .apply()
+        }
+
+        private fun clearUpdateAvailabilityStatic(ctx: Context, installedCode: Long) {
+            val prefs = ctx.applicationContext.getSharedPreferences(AUTO_UPDATE_PREFS, Context.MODE_PRIVATE)
+            prefs.edit()
+                .remove("pending_for_installed_code")
+                .remove("pending_target_version")
+                .remove("pending_target_code")
+                .remove("pending_is_rollback")
+                .remove("first_seen_update_for_code_$installedCode")
+                .remove("pending_reference_ms_for_$installedCode")
+                .apply()
+        }
+
+        fun computeExpiryStateStatic(ctx: Context, installedCode: Long): ExpiryState {
+            val prefs = ctx.applicationContext.getSharedPreferences(AUTO_UPDATE_PREFS, Context.MODE_PRIVATE)
+            val pendingForCode = prefs.getLong("pending_for_installed_code", -1L)
+            val refMs = prefs.getLong("pending_reference_ms_for_$installedCode", 0L)
+            if (pendingForCode != installedCode || refMs <= 0L) {
+                return ExpiryState(
+                    hasPendingUpdate = false,
+                    expired = false,
+                    isRollback = false,
+                    targetVersion = "",
+                    targetCode = -1L,
+                    daysRemaining = 14,
+                    msRemaining = MAX_VERSION_GRACE_MS
+                )
+            }
+            val trustedNow = BlockerEngine.getTrustedTimeTuple(ctx).first
+            val elapsedMs = max(0L, trustedNow - refMs)
+            val msRemaining = max(0L, MAX_VERSION_GRACE_MS - elapsedMs)
+            val expired = elapsedMs >= MAX_VERSION_GRACE_MS
+            val daysRemaining = if (expired) 0 else max(1, ceil(msRemaining / 86_400_000.0).toInt())
+            return ExpiryState(
+                hasPendingUpdate = true,
+                expired = expired,
+                isRollback = prefs.getBoolean("pending_is_rollback", false),
+                targetVersion = prefs.getString("pending_target_version", "") ?: "",
+                targetCode = prefs.getLong("pending_target_code", -1L),
+                daysRemaining = daysRemaining,
+                msRemaining = msRemaining
+            )
+        }
 
         fun isAutoUpdateEnabled(context: Context): Boolean {
             return context.applicationContext
@@ -81,37 +196,32 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
 
         /**
          * Background automatic release checker + verified auto-downloader.
-         * - Runs at most once every 6 hours (unless forced).
-         * - Downloads & verifies SHA-256 + package + higher versionCode + matching cert.
-         * - In Device Owner mode: silently installs automatically with zero taps.
-         * - On standard Android: posts a one-tap "Update Ready" notification and stages the APK
-         *   for instant installation when FocusBloom opens.
+         * - Always treats GitHub's Latest release as authoritative (supports seamless rollbacks!).
+         * - Tracks 14-day version expiry using trusted monotonic/network UTC (only for in-place installable releases!).
+         * - Downloads & verifies SHA-256 + package + matching signing cert.
          */
         fun checkAndPrepareAutoUpdateAsync(context: Context, force: Boolean = false) {
             val appCtx = context.applicationContext
             if (!BlockerEngine.isUserUnlocked(appCtx)) return
-            if (!isAutoUpdateEnabled(appCtx)) return
             if (autoUpdateInFlight) return
 
             val prefs = appCtx.getSharedPreferences(AUTO_UPDATE_PREFS, Context.MODE_PRIVATE)
-            val now = System.currentTimeMillis()
+            val now = BlockerEngine.getTrustedTimeTuple(appCtx).first
             val lastCheck = prefs.getLong("last_auto_check_ms", 0L)
-            if (!force && lastCheck > 0L && (now - lastCheck) < AUTO_CHECK_INTERVAL_MS) return
+            if (!force && lastCheck > 0L && now >= lastCheck && (now - lastCheck) < AUTO_CHECK_INTERVAL_MS) return
 
             autoUpdateInFlight = true
             bgUpdateExecutor.execute {
                 try {
-                    prefs.edit().putLong("last_auto_check_ms", System.currentTimeMillis()).apply()
-                    val plan = BlockerEngine.getPlan(appCtx)
-                    val isLocked = plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L
-                    if (isLocked && plan != null && plan.freezeUpdatesWhileLocked) return@execute
-
+                    prefs.edit().putLong("last_auto_check_ms", BlockerEngine.getTrustedTimeTuple(appCtx).first).apply()
                     val installed = getInstalledPackageInfoFor(appCtx)
                     val currentCode = getLongVersionCodeFor(installed)
+                    val currentVer = installed.versionName ?: "2.3.0"
                     val releaseJson = fetchJsonOverHttpsStatic(LATEST_RELEASE_API) ?: return@execute
                     val tagName = releaseJson.optString("tag_name", "").trim()
                     val latestVer = tagName.removePrefix("v").removePrefix("V")
                     val body = releaseJson.optString("body", "")
+                    var publishedAtMs = parseIso8601UtcMs(releaseJson.optString("published_at", ""))
                     val assets = releaseJson.optJSONArray("assets") ?: return@execute
 
                     var apkUrl: String? = null
@@ -130,6 +240,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
 
                     var expectedSha: String? = extractSha256Static(body)
                     var manifestCode: Long? = null
+                    var manifestRollback = false
                     if (manifestUrl != null) {
                         val mJson = fetchJsonOverHttpsStatic(manifestUrl)
                         if (mJson != null) {
@@ -138,21 +249,56 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                             if (mJson.has("versionCode")) {
                                 manifestCode = mJson.optLong("versionCode", -1L).takeIf { it > 0L }
                             }
+                            manifestRollback = mJson.optBoolean("isRollback", false)
+                            val mPub = parseIso8601UtcMs(mJson.optString("publishedAt", ""))
+                            if (mPub > 0L && (publishedAtMs <= 0L || mPub < publishedAtMs)) {
+                                publishedAtMs = mPub
+                            }
                         }
                     }
+
+                    // Installed build is newer than latest non-rollback public release -> not outdated!
+                    if (manifestCode != null && manifestCode <= currentCode) {
+                        if (!manifestRollback || manifestCode == currentCode) {
+                            clearUpdateAvailabilityStatic(appCtx, currentCode)
+                        }
+                        return@execute
+                    }
+                    if (manifestCode == null && (latestVer.isEmpty() || latestVer.equals(currentVer, ignoreCase = true))) {
+                        clearUpdateAvailabilityStatic(appCtx, currentCode)
+                        return@execute
+                    }
+
+                    val plan = BlockerEngine.getPlan(appCtx)
+                    val isLocked = plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L
+                    val isRollback = manifestRollback
+                    val installableInPlace = manifestCode != null && manifestCode > currentCode &&
+                        (expectedSha != null || (!isLocked && !isRollback))
+
+                    if (installableInPlace) {
+                        recordUpdateAvailabilityStatic(appCtx, currentCode, latestVer, manifestCode, isRollback, publishedAtMs)
+                    } else {
+                        return@execute
+                    }
+
+                    if (!isAutoUpdateEnabled(appCtx)) return@execute
+                    val expiry = computeExpiryStateStatic(appCtx, currentCode)
+
+                    val effectiveFrozen = isLocked && plan != null && plan.freezeUpdatesWhileLocked && !isRollback && !expiry.expired
+                    if (effectiveFrozen) return@execute
+                    if ((isLocked || isRollback || expiry.expired) && expectedSha == null) return@execute
                     if (manifestCode == null || manifestCode <= currentCode) return@execute
-                    if (isLocked && expectedSha == null) return@execute
 
                     val updatesDir = File(appCtx.cacheDir, "updates").apply { mkdirs() }
                     val stagedFile = File(updatesDir, "focusbloom-ready-$manifestCode.apk")
-                    if (!stagedFile.exists() || !verifyApkStatic(appCtx, stagedFile, installed, expectedSha)) {
+                    if (!stagedFile.exists() || !verifyApkStatic(appCtx, stagedFile, installed, expectedSha, allowRollback = isRollback)) {
                         val tempFile = File(updatesDir, "focusbloom-auto-tmp.apk")
                         if (tempFile.exists()) tempFile.delete()
                         if (!downloadQuietlyStatic(apkUrl, tempFile)) {
                             tempFile.delete()
                             return@execute
                         }
-                        if (!verifyApkStatic(appCtx, tempFile, installed, expectedSha)) {
+                        if (!verifyApkStatic(appCtx, tempFile, installed, expectedSha, allowRollback = isRollback)) {
                             tempFile.delete()
                             return@execute
                         }
@@ -165,12 +311,14 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                         .putLong("ready_version_code", manifestCode)
                         .putString("ready_version_name", latestVer)
                         .putString("ready_expected_sha256", expectedSha ?: "")
+                        .putBoolean("ready_is_rollback", isRollback)
                         .apply()
 
                     // Re-check freeze & checksum policy right before silent commit in case user locked plan mid-download
                     val freshPlan = BlockerEngine.getPlan(appCtx)
                     val stillLocked = freshPlan != null && freshPlan.isLocked && freshPlan.remainingCommitmentMs > 0L
-                    if (stillLocked && freshPlan != null && freshPlan.freezeUpdatesWhileLocked) return@execute
+                    val stillFrozen = stillLocked && freshPlan != null && freshPlan.freezeUpdatesWhileLocked && !isRollback && !expiry.expired
+                    if (stillFrozen) return@execute
                     if (stillLocked && expectedSha == null) return@execute
 
                     // In Device Owner mode, Android allows silent zero-tap commit!
@@ -216,34 +364,38 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         }
 
         private fun fetchJsonOverHttpsStatic(urlStr: String): JSONObject? {
-            var currentUrl = urlStr
-            var hops = 0
-            while (hops <= 3) {
-                val url = URL(currentUrl)
-                if (url.protocol != "https") return null
-                val host = url.host.lowercase(Locale.ROOT)
-                if (host != "api.github.com" && !ALLOWED_REDIRECT_HOSTS.contains(host)) return null
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = false
-                    connectTimeout = 10_000
-                    readTimeout = 15_000
-                    setRequestProperty("Accept", "application/vnd.github+json")
-                    setRequestProperty("User-Agent", "FocusBloom-Android-Updater")
-                }
-                try {
-                    val code = conn.responseCode
-                    if (code in 300..399) {
-                        currentUrl = conn.getHeaderField("Location") ?: return null
-                        hops++
-                        continue
+            return try {
+                var currentUrl = urlStr
+                var hops = 0
+                while (hops <= 3) {
+                    val url = URL(currentUrl)
+                    if (url.protocol != "https") return null
+                    val host = url.host.lowercase(Locale.ROOT)
+                    if (host != "api.github.com" && !ALLOWED_REDIRECT_HOSTS.contains(host)) return null
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = false
+                        connectTimeout = 10_000
+                        readTimeout = 15_000
+                        setRequestProperty("Accept", "application/vnd.github+json")
+                        setRequestProperty("User-Agent", "FocusBloom-Android-Updater")
                     }
-                    if (code != 200) return null
-                    return JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
-                } finally {
-                    conn.disconnect()
+                    try {
+                        val code = conn.responseCode
+                        if (code in 300..399) {
+                            currentUrl = conn.getHeaderField("Location") ?: return null
+                            hops++
+                            continue
+                        }
+                        if (code != 200) return null
+                        return JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                    } finally {
+                        conn.disconnect()
+                    }
                 }
+                null
+            } catch (_: Exception) {
+                null
             }
-            return null
         }
 
         private fun downloadQuietlyStatic(initialUrl: String, dest: File): Boolean {
@@ -290,7 +442,8 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
             ctx: Context,
             apkFile: File,
             installed: PackageInfo,
-            expectedSha: String?
+            expectedSha: String?,
+            allowRollback: Boolean = false
         ): Boolean {
             if (!apkFile.exists() || apkFile.length() < 100_000L) return false
             if (expectedSha != null) {
@@ -320,7 +473,13 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                 pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
             } ?: return false
             if (archive.packageName != ctx.packageName) return false
-            if (getLongVersionCodeFor(archive) <= getLongVersionCodeFor(installed)) return false
+            val archiveCode = getLongVersionCodeFor(archive)
+            val installedCode = getLongVersionCodeFor(installed)
+            if (allowRollback) {
+                if (archiveCode == installedCode) return false
+            } else {
+                if (archiveCode <= installedCode) return false
+            }
 
             fun certsOf(info: PackageInfo): Set<String> {
                 val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -414,7 +573,10 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         val apkDownloadUrl: String,
         val apkSizeBytes: Long,
         val releaseNotes: String,
-        val expectedSha256: String?
+        val expectedSha256: String?,
+        val isRollback: Boolean = false,
+        val mandatoryExpired: Boolean = false,
+        val requiresManualDowngrade: Boolean = false
     )
 
     private val executor = Executors.newSingleThreadExecutor()
@@ -430,6 +592,36 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         } catch (_: Exception) {
         }
         super.invalidate()
+    }
+
+    @ReactMethod
+    fun getUpdateExpiryStatus(promise: Promise) {
+        try {
+            val installed = getInstalledPackageInfo()
+            val installedCode = getLongVersionCodeCompat(installed)
+            val currentVersionName = installed.versionName ?: "2.3.0"
+            val expiry = computeExpiryStateStatic(reactContext, installedCode)
+            val canInstall = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                reactContext.packageManager.canRequestPackageInstalls()
+            } else {
+                true
+            }
+            val map = Arguments.createMap().apply {
+                putBoolean("hasPendingUpdate", expiry.hasPendingUpdate)
+                putBoolean("expired", expiry.expired)
+                putBoolean("isRollback", expiry.isRollback)
+                putString("targetVersion", expiry.targetVersion)
+                putDouble("targetVersionCode", expiry.targetCode.toDouble())
+                putInt("daysRemaining", expiry.daysRemaining)
+                putDouble("msRemaining", expiry.msRemaining.toDouble())
+                putString("currentVersion", currentVersionName)
+                putDouble("currentVersionCode", installedCode.toDouble())
+                putBoolean("canInstallNow", canInstall)
+            }
+            promise.resolve(map)
+        } catch (e: Exception) {
+            promise.reject("UPD_EXPIRY_ERR", e.message, e)
+        }
     }
 
     @ReactMethod
@@ -477,9 +669,20 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
     fun triggerAutoUpdateCheckAndInstall(promise: Promise) {
         executor.execute {
             try {
+                val prefs = reactContext.applicationContext.getSharedPreferences(AUTO_UPDATE_PREFS, Context.MODE_PRIVATE)
+                val installed = getInstalledPackageInfo()
+                val installedCode = getLongVersionCodeCompat(installed)
+                val expiry = computeExpiryStateStatic(reactContext, installedCode)
+                val readyPath = prefs.getString("ready_apk_path", null)
+                val readyCode = prefs.getLong("ready_version_code", 0L)
+                val readyName = prefs.getString("ready_version_name", "") ?: ""
+                val readyExpectedSha = prefs.getString("ready_expected_sha256", null)?.takeIf { it.length == 64 }
+                val readyRollback = prefs.getBoolean("ready_is_rollback", false)
+
                 val plan = BlockerEngine.getPlan(reactContext)
                 val isLocked = plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L
-                if (isLocked && plan != null && plan.freezeUpdatesWhileLocked) {
+                val allowBypassFreeze = expiry.expired || readyRollback || expiry.isRollback
+                if (isLocked && plan != null && plan.freezeUpdatesWhileLocked && !allowBypassFreeze) {
                     val res = Arguments.createMap().apply {
                         putBoolean("prompted", false)
                         putBoolean("needsInstallPermission", false)
@@ -489,18 +692,10 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                     return@execute
                 }
 
-                val prefs = reactContext.applicationContext.getSharedPreferences(AUTO_UPDATE_PREFS, Context.MODE_PRIVATE)
-                val installed = getInstalledPackageInfo()
-                val installedCode = getLongVersionCodeCompat(installed)
-                val readyPath = prefs.getString("ready_apk_path", null)
-                val readyCode = prefs.getLong("ready_version_code", 0L)
-                val readyName = prefs.getString("ready_version_name", "") ?: ""
-                val readyExpectedSha = prefs.getString("ready_expected_sha256", null)?.takeIf { it.length == 64 }
-
                 if (!readyPath.isNullOrBlank() && readyCode > installedCode) {
                     val file = File(readyPath)
-                    val checksumAllowed = !isLocked || readyExpectedSha != null
-                    if (checksumAllowed && file.exists() && verifyApkStatic(reactContext, file, installed, readyExpectedSha)) {
+                    val checksumAllowed = (!isLocked && !readyRollback) || readyExpectedSha != null
+                    if (checksumAllowed && file.exists() && verifyApkStatic(reactContext, file, installed, readyExpectedSha, allowRollback = readyRollback)) {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                             !reactContext.packageManager.canRequestPackageInstalls()
                         ) {
@@ -567,7 +762,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         try {
             val info = getInstalledPackageInfo()
             val map = Arguments.createMap().apply {
-                putString("versionName", info.versionName ?: "2.2.1")
+                putString("versionName", info.versionName ?: "2.3.0")
                 putDouble("versionCode", getLongVersionCodeCompat(info).toDouble())
             }
             promise.resolve(map)
@@ -581,9 +776,13 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val candidate = pendingCandidate
+                val installed = getInstalledPackageInfo()
+                val installedCode = getLongVersionCodeCompat(installed)
+                val expiry = computeExpiryStateStatic(reactContext, installedCode)
                 val plan = BlockerEngine.getPlan(reactContext)
                 val isLocked = plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L
-                val frozen = isLocked && plan != null && plan.freezeUpdatesWhileLocked
+                val allowBypassFreeze = expiry.expired || (candidate?.isRollback == true) || expiry.isRollback
+                val frozen = isLocked && plan != null && plan.freezeUpdatesWhileLocked && !allowBypassFreeze
                 val candidateOk = candidate != null && (!isLocked || candidate.expectedSha256 != null)
 
                 var stagedOk = false
@@ -592,18 +791,18 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                     val readyPath = prefs.getString("ready_apk_path", null)
                     val readyCode = prefs.getLong("ready_version_code", 0L)
                     val readySha = prefs.getString("ready_expected_sha256", null)?.takeIf { it.length == 64 }
-                    val installed = getInstalledPackageInfo()
+                    val readyRollback = prefs.getBoolean("ready_is_rollback", false)
                     if (!readyPath.isNullOrBlank() &&
-                        readyCode > getLongVersionCodeCompat(installed) &&
+                        readyCode > installedCode &&
                         (!isLocked || readySha != null)
                     ) {
                         val file = File(readyPath)
-                        stagedOk = file.exists() && verifyApkStatic(reactContext, file, installed, readySha)
+                        stagedOk = file.exists() && verifyApkStatic(reactContext, file, installed, readySha, allowRollback = readyRollback)
                     }
                 }
 
-                // Only grant narrow self-update window when a valid, non-frozen, checksum-backed update exists
-                if (!frozen && (candidateOk || stagedOk)) {
+                // Grant narrow self-update window when a valid, non-frozen, checksum-backed update or mandatory expiry exists
+                if (!frozen && (candidateOk || stagedOk || expiry.expired)) {
                     BlockerEngine.grantSelfUpdateWindow(reactContext, 90_000L)
                 }
                 val intent = Intent(
@@ -623,12 +822,12 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         executor.execute {
             try {
                 val installed = getInstalledPackageInfo()
-                val currentVersionName = installed.versionName ?: "2.2.1"
+                val currentVersionName = installed.versionName ?: "2.3.0"
                 val currentVersionCode = getLongVersionCodeCompat(installed)
 
                 val plan = BlockerEngine.getPlan(reactContext)
                 val isLocked = plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L
-                val frozen = isLocked && plan != null && plan.freezeUpdatesWhileLocked
+                val planFreeze = isLocked && plan != null && plan.freezeUpdatesWhileLocked
                 val canInstall = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     reactContext.packageManager.canRequestPackageInstalls()
                 } else {
@@ -637,17 +836,22 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
 
                 val releaseJson = fetchJsonOverHttps(LATEST_RELEASE_API)
                     ?: run {
+                        val cachedExpiry = computeExpiryStateStatic(reactContext, currentVersionCode)
                         val res = Arguments.createMap().apply {
                             putBoolean("checked", false)
-                            putBoolean("updateAvailable", false)
+                            putBoolean("updateAvailable", cachedExpiry.hasPendingUpdate)
+                            putBoolean("isRollback", cachedExpiry.isRollback)
+                            putBoolean("mandatoryExpired", cachedExpiry.expired)
+                            putInt("daysUntilMandatory", cachedExpiry.daysRemaining)
+                            putBoolean("requiresManualDowngrade", cachedExpiry.targetCode in 1 until currentVersionCode)
                             putString("currentVersion", currentVersionName)
-                            putString("latestVersion", currentVersionName)
+                            putString("latestVersion", if (cachedExpiry.targetVersion.isNotBlank()) cachedExpiry.targetVersion else currentVersionName)
                             putDouble("apkSizeBytes", 0.0)
                             putString("releaseNotes", "")
                             putBoolean("hasChecksum", false)
-                            putBoolean("frozenByPlan", frozen)
+                            putBoolean("frozenByPlan", planFreeze && !cachedExpiry.expired && !cachedExpiry.isRollback)
                             putBoolean("canInstallNow", canInstall)
-                            putString("statusMessage", "Could not reach the update server right now. Try again when online.")
+                            putString("statusMessage", "Could not reach the update server right now. Connect to the internet and try again.")
                         }
                         promise.resolve(res)
                         return@execute
@@ -656,6 +860,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                 val tagName = releaseJson.optString("tag_name", "").trim()
                 val latestVersion = tagName.removePrefix("v").removePrefix("V")
                 val body = releaseJson.optString("body", "").trim()
+                var publishedAtMs = parseIso8601UtcMs(releaseJson.optString("published_at", ""))
                 val assets = releaseJson.optJSONArray("assets")
 
                 var apkUrl: String? = null
@@ -678,6 +883,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
 
                 var expectedSha256: String? = extractSha256FromText(body)
                 var manifestVersionCode: Long? = null
+                var manifestRollback = false
                 if (manifestUrl != null) {
                     val mJson = fetchJsonOverHttps(manifestUrl)
                     if (mJson != null) {
@@ -688,17 +894,48 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                         if (mJson.has("versionCode")) {
                             manifestVersionCode = mJson.optLong("versionCode", -1L).takeIf { it > 0L }
                         }
+                        manifestRollback = mJson.optBoolean("isRollback", false)
+                        val mPub = parseIso8601UtcMs(mJson.optString("publishedAt", ""))
+                        if (mPub > 0L && (publishedAtMs <= 0L || mPub < publishedAtMs)) {
+                            publishedAtMs = mPub
+                        }
                     }
                 }
 
-                // When manifestVersionCode is present, it is authoritative (never fall back to semver if <= current)
-                val isNewer = if (manifestVersionCode != null) {
+                // Latest GitHub Release is authoritative:
+                // - Higher versionCode (including seamless rollbacks from rollback-release.yml) installs in-place & tracks 14-day expiry.
+                // - Lower versionCode without isRollback means installed build is newer than latest public release -> NOT outdated!
+                // - Lower versionCode with isRollback=true surfaces an advisory rollback notice, never an unskippable lockout!
+                val isNewerCode = if (manifestVersionCode != null) {
                     manifestVersionCode > currentVersionCode
                 } else {
-                    compareSemver(latestVersion, currentVersionName) > 0
+                    latestVersion.isNotEmpty() && compareSemver(latestVersion, currentVersionName) > 0
                 }
-                val updateAvailable = apkUrl != null && isNewer
-                val eligibleToInstall = updateAvailable && !frozen && (!isLocked || expectedSha256 != null)
+                val isLowerCode = manifestVersionCode != null && manifestVersionCode < currentVersionCode
+                val isRollback = (isNewerCode && manifestRollback) || (isLowerCode && manifestRollback)
+                val requiresManualDowngrade = isLowerCode && manifestRollback
+                val updateAvailable = apkUrl != null && (isNewerCode || (isLowerCode && manifestRollback))
+
+                val installableInPlace = updateAvailable && !requiresManualDowngrade &&
+                    (expectedSha256 != null || (!isLocked && !isRollback))
+
+                if (installableInPlace) {
+                    recordUpdateAvailabilityStatic(
+                        reactContext,
+                        currentVersionCode,
+                        latestVersion,
+                        manifestVersionCode,
+                        isRollback,
+                        publishedAtMs
+                    )
+                } else if (!updateAvailable) {
+                    clearUpdateAvailabilityStatic(reactContext, currentVersionCode)
+                }
+
+                val expiry = computeExpiryStateStatic(reactContext, currentVersionCode)
+                val effectiveFrozen = planFreeze && !isRollback && !expiry.expired
+                val eligibleToInstall = updateAvailable && !effectiveFrozen &&
+                    ((!isLocked && !isRollback && !expiry.expired) || expectedSha256 != null)
 
                 if (eligibleToInstall && apkUrl != null) {
                     pendingCandidate = VerifiedReleaseCandidate(
@@ -707,7 +944,10 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                         apkDownloadUrl = apkUrl,
                         apkSizeBytes = apkSize,
                         releaseNotes = cleanReleaseNotes(body),
-                        expectedSha256 = expectedSha256
+                        expectedSha256 = expectedSha256,
+                        isRollback = isRollback,
+                        mandatoryExpired = expiry.expired,
+                        requiresManualDowngrade = requiresManualDowngrade
                     )
                 } else {
                     pendingCandidate = null
@@ -716,29 +956,48 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                 val res = Arguments.createMap().apply {
                     putBoolean("checked", true)
                     putBoolean("updateAvailable", updateAvailable)
+                    putBoolean("isRollback", isRollback)
+                    putBoolean("mandatoryExpired", expiry.expired && installableInPlace)
+                    putInt("daysUntilMandatory", expiry.daysRemaining)
+                    putBoolean("requiresManualDowngrade", requiresManualDowngrade)
                     putString("currentVersion", currentVersionName)
                     putString("latestVersion", if (latestVersion.isNotEmpty()) latestVersion else currentVersionName)
                     putDouble("apkSizeBytes", apkSize.toDouble())
                     putString("releaseNotes", cleanReleaseNotes(body))
                     putBoolean("hasChecksum", expectedSha256 != null)
-                    putBoolean("frozenByPlan", frozen)
+                    putBoolean("frozenByPlan", effectiveFrozen)
                     putBoolean("canInstallNow", canInstall)
                     putString(
                         "statusMessage",
                         when {
                             !updateAvailable -> "You are on the latest version ($currentVersionName)."
-                            frozen -> "Updates are paused while your strict plan has Update Freeze turned on."
-                            else -> "Version $latestVersion is ready to download."
+                            requiresManualDowngrade -> "Advisory rollback v$latestVersion has a lower Android build code than v$currentVersionName. Publish via Rollback Release workflow for 1-tap seamless rollback."
+                            expiry.expired && installableInPlace -> "This version ($currentVersionName) expired after 14 days. Install v$latestVersion to continue."
+                            isRollback -> "Rollback recommended: switch to stable release v$latestVersion (required within ${expiry.daysRemaining}d)."
+                            effectiveFrozen -> "Updates are paused while your strict plan has Update Freeze turned on (auto-unlocks if required after 14 days)."
+                            else -> "Version $latestVersion is ready to install (required within ${expiry.daysRemaining}d)."
                         }
                     )
                 }
                 promise.resolve(res)
             } catch (e: Exception) {
+                val installedFallback = try {
+                    getInstalledPackageInfo()
+                } catch (_: Exception) {
+                    null
+                }
+                val fallbackVer = installedFallback?.versionName ?: "2.3.0"
+                val fallbackCode = installedFallback?.let { getLongVersionCodeCompat(it) } ?: -1L
+                val cachedExpiry = if (fallbackCode > 0L) computeExpiryStateStatic(reactContext, fallbackCode) else null
                 val res = Arguments.createMap().apply {
                     putBoolean("checked", false)
-                    putBoolean("updateAvailable", false)
-                    putString("currentVersion", "2.2.1")
-                    putString("latestVersion", "2.2.1")
+                    putBoolean("updateAvailable", cachedExpiry?.hasPendingUpdate == true)
+                    putBoolean("isRollback", cachedExpiry?.isRollback == true)
+                    putBoolean("mandatoryExpired", cachedExpiry?.expired == true)
+                    putInt("daysUntilMandatory", cachedExpiry?.daysRemaining ?: 14)
+                    putBoolean("requiresManualDowngrade", false)
+                    putString("currentVersion", fallbackVer)
+                    putString("latestVersion", cachedExpiry?.targetVersion?.takeIf { it.isNotBlank() } ?: fallbackVer)
                     putDouble("apkSizeBytes", 0.0)
                     putString("releaseNotes", "")
                     putBoolean("hasChecksum", false)
@@ -761,16 +1020,20 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                     return@execute
                 }
 
+                val installed = getInstalledPackageInfo()
+                val installedCode = getLongVersionCodeCompat(installed)
+                val expiry = computeExpiryStateStatic(reactContext, installedCode)
                 val plan = BlockerEngine.getPlan(reactContext)
                 val isLocked = plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L
-                if (isLocked && plan != null && plan.freezeUpdatesWhileLocked) {
+                val allowBypassFreeze = candidate.isRollback || candidate.mandatoryExpired || expiry.expired
+                if (isLocked && plan != null && plan.freezeUpdatesWhileLocked && !allowBypassFreeze) {
                     resolveError(promise, "Updates are frozen until your locked plan ends.")
                     return@execute
                 }
 
-                // Fail closed if locked and release has no SHA-256 checksum
-                if (isLocked && candidate.expectedSha256 == null) {
-                    resolveError(promise, "This update cannot be installed during a locked plan because it is missing a verification checksum.")
+                // Fail closed if locked, rollback, or mandatory expiry and release has no SHA-256 checksum
+                if ((isLocked || candidate.isRollback || candidate.mandatoryExpired || expiry.expired) && candidate.expectedSha256 == null) {
+                    resolveError(promise, "This update cannot be installed because it is missing a verification checksum.")
                     return@execute
                 }
 
@@ -782,6 +1045,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                     val res = Arguments.createMap().apply {
                         putBoolean("success", false)
                         putBoolean("needsInstallPermission", true)
+                        putBoolean("requiresManualRollback", false)
                         putString("message", "Allow FocusBloom to install updates first, then tap Download & Install again.")
                     }
                     promise.resolve(res)
@@ -812,11 +1076,29 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                     }
                 }
 
-                // 2. Native APK archive verification: packageName, higher versionCode, matching signing cert!
-                val verifyResult = verifyDownloadedApk(apkFile)
+                // 2. Native APK archive verification: packageName, version policy, matching signing cert!
+                val verifyResult = verifyDownloadedApk(apkFile, allowRollback = candidate.isRollback)
                 if (!verifyResult.first) {
                     apkFile.delete()
                     resolveError(promise, verifyResult.second)
+                    return@execute
+                }
+
+                // Android public PackageInstaller forbids lower-versionCode in-place downgrades (even for Device Owner).
+                // Rollbacks published via the Rollback Release workflow automatically bump versionCode so they install seamlessly in-place!
+                val archiveCode = verifyResult.third
+                if (archiveCode > 0L && archiveCode < installedCode) {
+                    apkFile.delete()
+                    val res = Arguments.createMap().apply {
+                        putBoolean("success", false)
+                        putBoolean("needsInstallPermission", false)
+                        putBoolean("requiresManualRollback", true)
+                        putString(
+                            "message",
+                            "v${candidate.versionName} has a lower Android build code ($archiveCode < $installedCode). Android blocks direct downgrade installs unless the rollback is published with the Rollback Release workflow (which auto-bumps versionCode for 1-tap seamless rollback)."
+                        )
+                    }
+                    promise.resolve(res)
                     return@execute
                 }
 
@@ -844,6 +1126,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                 val res = Arguments.createMap().apply {
                     putBoolean("success", true)
                     putBoolean("needsInstallPermission", false)
+                    putBoolean("requiresManualRollback", false)
                     putString("message", "Verified update ready. Confirm installation to finish.")
                 }
                 promise.resolve(res)
@@ -856,7 +1139,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
 
     // ─── Native Verification & Networking ──────────────────────────────
 
-    private fun verifyDownloadedApk(apkFile: File): Pair<Boolean, String> {
+    private fun verifyDownloadedApk(apkFile: File, allowRollback: Boolean = false): Triple<Boolean, String, Long> {
         val pm = reactContext.packageManager
         val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             PackageManager.GET_SIGNING_CERTIFICATES
@@ -870,26 +1153,32 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         } else {
             @Suppress("DEPRECATION")
             pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
-        } ?: return Pair(false, "The downloaded update file could not be read.")
+        } ?: return Triple(false, "The downloaded update file could not be read.", -1L)
 
         if (archiveInfo.packageName != reactContext.packageName) {
-            return Pair(false, "Update rejected: package identifier does not match FocusBloom.")
+            return Triple(false, "Update rejected: package identifier does not match FocusBloom.", -1L)
         }
 
         val installed = getInstalledPackageInfo()
         val installedCode = getLongVersionCodeCompat(installed)
         val archiveCode = getLongVersionCodeCompat(archiveInfo)
-        if (archiveCode <= installedCode) {
-            return Pair(false, "Update rejected: downgrades and duplicate versions are blocked.")
+        if (allowRollback) {
+            if (archiveCode == installedCode) {
+                return Triple(false, "You already have this exact build installed.", archiveCode)
+            }
+        } else {
+            if (archiveCode <= installedCode) {
+                return Triple(false, "Update rejected: downgrades and duplicate versions are blocked.", archiveCode)
+            }
         }
 
         val installedCerts = extractSigningCertSha256s(installed)
         val archiveCerts = extractSigningCertSha256s(archiveInfo)
         if (installedCerts.isEmpty() || archiveCerts.isEmpty() || installedCerts != archiveCerts) {
-            return Pair(false, "Update rejected: signing certificate does not match your installed FocusBloom.")
+            return Triple(false, "Update rejected: signing certificate does not match your installed FocusBloom.", archiveCode)
         }
 
-        return Pair(true, "Verified")
+        return Triple(true, "Verified", archiveCode)
     }
 
     private fun installViaPackageInstallerSession(apkFile: File) {
@@ -983,36 +1272,40 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
     }
 
     private fun fetchJsonOverHttps(urlStr: String): JSONObject? {
-        var currentUrl = urlStr
-        var hops = 0
-        while (hops <= 3) {
-            val url = URL(currentUrl)
-            if (url.protocol != "https") return null
-            val host = url.host.lowercase(Locale.ROOT)
-            if (host != "api.github.com" && !ALLOWED_REDIRECT_HOSTS.contains(host)) return null
+        return try {
+            var currentUrl = urlStr
+            var hops = 0
+            while (hops <= 3) {
+                val url = URL(currentUrl)
+                if (url.protocol != "https") return null
+                val host = url.host.lowercase(Locale.ROOT)
+                if (host != "api.github.com" && !ALLOWED_REDIRECT_HOSTS.contains(host)) return null
 
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = 10_000
-                readTimeout = 15_000
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "FocusBloom-Android-Updater")
-            }
-            try {
-                val code = conn.responseCode
-                if (code in 300..399) {
-                    currentUrl = conn.getHeaderField("Location") ?: return null
-                    hops++
-                    continue
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 10_000
+                    readTimeout = 15_000
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("User-Agent", "FocusBloom-Android-Updater")
                 }
-                if (code != 200) return null
-                val text = conn.inputStream.bufferedReader().use { it.readText() }
-                return JSONObject(text)
-            } finally {
-                conn.disconnect()
+                try {
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        currentUrl = conn.getHeaderField("Location") ?: return null
+                        hops++
+                        continue
+                    }
+                    if (code != 200) return null
+                    val text = conn.inputStream.bufferedReader().use { it.readText() }
+                    return JSONObject(text)
+                } finally {
+                    conn.disconnect()
+                }
             }
+            null
+        } catch (_: Exception) {
+            null
         }
-        return null
     }
 
     private fun getInstalledPackageInfo(): PackageInfo {

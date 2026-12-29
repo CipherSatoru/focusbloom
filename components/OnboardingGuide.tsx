@@ -17,15 +17,9 @@ import {
   LockIcon,
   ClockIcon,
   TrophyIcon,
-  CheckIcon,
   XIcon,
 } from '@/components/icons/Icons';
-import {
-  openAccessibilitySettings,
-  openOverlaySettings,
-  openUsageAccessSettings,
-  requestDeviceAdmin,
-} from '@/native/FocusNative';
+import { isAndroidNative } from '@/native/FocusNative';
 
 export const OnboardingGuide: React.FC = () => {
   const { colors, theme } = useTheme();
@@ -33,24 +27,33 @@ export const OnboardingGuide: React.FC = () => {
   const guideModalOpen = useStore((s) => s.guideModalOpen);
   const onboardingSeen = useStore((s) => s.onboardingSeen);
   const restrictedGuideOpen = useStore((s) => s.restrictedGuideOpen);
+  const ringingAlarm = useStore((s) => s.ringingAlarm);
   const setGuideModalOpen = useStore((s) => s.setGuideModalOpen);
   const setOnboardingSeen = useStore((s) => s.setOnboardingSeen);
-  const setRestrictedGuideOpen = useStore((s) => s.setRestrictedGuideOpen);
-  const permissions = useStore((s) => s.permissions);
-  const refreshPermissions = useStore((s) => s.refreshPermissions);
 
   const [step, setStep] = useState(0);
-  const visible = (guideModalOpen || !onboardingSeen) && !restrictedGuideOpen;
+  const visible =
+    (guideModalOpen || !onboardingSeen) && !restrictedGuideOpen && !ringingAlarm?.active;
 
   const finish = () => {
     setOnboardingSeen(true);
     setGuideModalOpen(false);
     setStep(0);
-  };
-
-  const handleActivateAdmin = async () => {
-    await requestDeviceAdmin();
-    await refreshPermissions();
+    if (!isAndroidNative) return;
+    const perms = useStore.getState().permissions;
+    if (
+      !perms.deviceAdmin ||
+      !perms.usageAccess ||
+      !perms.overlay ||
+      !perms.accessibility ||
+      !perms.batteryOptimizationExempt
+    ) {
+      useStore
+        .getState()
+        .openSetupWizard(
+          'Let’s enable your 5 core protections step-by-step (takes ~30 seconds, auto-advances).'
+        );
+    }
   };
 
   const steps = [
@@ -67,12 +70,16 @@ export const OnboardingGuide: React.FC = () => {
       ],
     },
     {
-      title: 'Turn on core shields',
+      title: 'Quick 5-Shield Guided Setup',
       badge: 'Step 2 of 4',
       icon: <LockIcon size={28} color={colors.primaryText} />,
       body:
-        'Enable these 4 Android permissions so FocusBloom can enforce timers and prevent impulsive uninstalling.',
-      bullets: [],
+        'Right after this tour, Guided Setup opens each of the 5 Android protections for you one-by-one and advances automatically—no hunting through Settings.',
+      bullets: [
+        'Uninstall Guard (Device Admin) greys out FocusBloom’s Uninstall button while your plan is locked.',
+        'Usage Access, Display Over Apps, Background Battery, and Focus Shield (Accessibility) enforce exact timers and stop tampering.',
+        'All 5 core shields are required before locking a strict plan so there are zero easy loopholes.',
+      ],
     },
     {
       title: 'How strict plans work',
@@ -142,115 +149,18 @@ export const OnboardingGuide: React.FC = () => {
           </Text>
           <Text style={[styles.lead, { color: colors.textSecondary }]}>{current.body}</Text>
 
-          {step === 1 ? (
-            <View style={styles.permList}>
-              {[
-                {
-                  key: 'acc',
-                  title: 'Focus Shield (Accessibility)',
-                  sub: 'Detects blocked apps & social URLs',
-                  active: permissions.accessibility,
-                  onPress: async () => {
-                    await openAccessibilitySettings();
-                    await refreshPermissions();
-                  },
-                },
-                {
-                  key: 'usage',
-                  title: 'Usage Access',
-                  sub: 'Tracks exact daily minutes used',
-                  active: permissions.usageAccess,
-                  onPress: async () => {
-                    await openUsageAccessSettings();
-                    await refreshPermissions();
-                  },
-                },
-                {
-                  key: 'overlay',
-                  title: 'Display Over Other Apps',
-                  sub: 'Shows the calm pause screen when time is up',
-                  active: permissions.overlay,
-                  onPress: async () => {
-                    await openOverlaySettings();
-                    await refreshPermissions();
-                  },
-                },
-                {
-                  key: 'admin',
-                  title: 'Uninstall Guard (Device Admin)',
-                  sub: 'Stops FocusBloom itself from being uninstalled while locked',
-                  active: permissions.deviceAdmin,
-                  onPress: handleActivateAdmin,
-                },
-              ].map((item) => (
-                <TouchableOpacity
-                  key={item.key}
-                  onPress={() => {
-                    Haptics.selectionAsync().catch(() => {});
-                    item.onPress();
-                  }}
-                  activeOpacity={0.75}
-                  style={[styles.permRow, { backgroundColor: colors.surface }]}
-                >
-                  <View
-                    style={[
-                      styles.permDot,
-                      {
-                        backgroundColor: item.active ? colors.successSoft : colors.surfaceAlt,
-                      },
-                    ]}
-                  >
-                    {item.active ? (
-                      <CheckIcon size={15} color={colors.successText} />
-                    ) : (
-                      <LockIcon size={14} color={colors.textMuted} />
-                    )}
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.permTitle, { color: colors.textPrimary }]}>
-                      {item.title}
-                    </Text>
-                    <Text style={[styles.permSub, { color: colors.textMuted }]}>{item.sub}</Text>
-                  </View>
-                  <Text
-                    style={[
-                      styles.permAction,
-                      { color: item.active ? colors.successText : colors.primaryText },
-                    ]}
-                  >
-                    {item.active ? 'Active' : 'Allow'}
+          <View style={styles.bulletList}>
+            {current.bullets.map((b, i) => (
+              <View key={i} style={[styles.bulletCard, { backgroundColor: colors.surface }]}>
+                <View style={[styles.bulletNum, { backgroundColor: colors.primarySoft }]}>
+                  <Text style={[styles.bulletNumText, { color: colors.primaryText }]}>
+                    {i + 1}
                   </Text>
-                </TouchableOpacity>
-              ))}
-
-              {!permissions.accessibility && (
-                <TouchableOpacity
-                  onPress={() => setRestrictedGuideOpen(true)}
-                  style={[styles.helperBox, { backgroundColor: colors.warningSoft }]}
-                >
-                  <Text style={[styles.helperTitle, { color: colors.warningText }]}>
-                    Greyed out? Open the “Restricted Setting” Step-by-Step Guide
-                  </Text>
-                  <Text style={[styles.helperSub, { color: colors.textSecondary }]}>
-                    Android 13–15 locks Accessibility for apps installed outside the Play Store until you allow it once in App Info. Tap here for Android, Tecno, Samsung, and Xiaomi steps.
-                  </Text>
-                </TouchableOpacity>
-              )}
-            </View>
-          ) : (
-            <View style={styles.bulletList}>
-              {current.bullets.map((b, i) => (
-                <View key={i} style={[styles.bulletCard, { backgroundColor: colors.surface }]}>
-                  <View style={[styles.bulletNum, { backgroundColor: colors.primarySoft }]}>
-                    <Text style={[styles.bulletNumText, { color: colors.primaryText }]}>
-                      {i + 1}
-                    </Text>
-                  </View>
-                  <Text style={[styles.bulletText, { color: colors.textPrimary }]}>{b}</Text>
                 </View>
-              ))}
-            </View>
-          )}
+                <Text style={[styles.bulletText, { color: colors.textPrimary }]}>{b}</Text>
+              </View>
+            ))}
+          </View>
         </ScrollView>
 
         {/* Progress dots + footer buttons */}

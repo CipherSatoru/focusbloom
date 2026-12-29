@@ -46,6 +46,8 @@ export interface NativeSnapshot {
   onlineDomainLastSyncMs: number;
   onlineDomainSyncEnabled: boolean;
   onlineDomainSourceName: string;
+  installedAppsVersion?: number;
+  uninstalledGuardedPackages?: string[];
   usageSecondsToday: Record<string, number>;
   plan: CommitmentPlan | null;
   activeFocusSession: ActiveFocusSession | null;
@@ -165,6 +167,10 @@ export interface StudentRoutines {
 export interface UpdateCheckResult {
   checked: boolean;
   updateAvailable: boolean;
+  isRollback?: boolean;
+  mandatoryExpired?: boolean;
+  daysUntilMandatory?: number;
+  requiresManualDowngrade?: boolean;
   currentVersion: string;
   latestVersion: string;
   apkSizeBytes: number;
@@ -173,6 +179,19 @@ export interface UpdateCheckResult {
   frozenByPlan: boolean;
   canInstallNow: boolean;
   statusMessage: string;
+}
+
+export interface UpdateExpiryStatus {
+  hasPendingUpdate: boolean;
+  expired: boolean;
+  isRollback: boolean;
+  targetVersion: string;
+  targetVersionCode: number;
+  daysRemaining: number;
+  msRemaining: number;
+  currentVersion: string;
+  currentVersionCode: number;
+  canInstallNow: boolean;
 }
 
 export interface AutoUpdateStatus {

@@ -14,6 +14,7 @@ import type {
   StudentRoutines,
   StudyPingConfig,
   UpdateCheckResult,
+  UpdateExpiryStatus,
   WakeAlarm,
 } from '@/types';
 import {
@@ -34,20 +35,43 @@ import {
   getStudentAlarms,
   getStudentRoutines,
   getStudyPingStatus,
+  getUpdateExpiryStatus,
   getWeeklyUsageTotals,
   isAndroidNative,
   startBlockingService,
   triggerAutoUpdateCheckAndInstall,
 } from '@/native/FocusNative';
 
+export function hasAllCoreProtections(perms: PermissionStatus): boolean {
+  return Boolean(
+    perms.deviceAdmin &&
+      perms.usageAccess &&
+      perms.overlay &&
+      perms.accessibility &&
+      perms.batteryOptimizationExempt
+  );
+}
+
+export function countMissingCoreProtections(perms: PermissionStatus): number {
+  let missing = 0;
+  if (!perms.deviceAdmin) missing++;
+  if (!perms.usageAccess) missing++;
+  if (!perms.overlay) missing++;
+  if (!perms.accessibility) missing++;
+  if (!perms.batteryOptimizationExempt) missing++;
+  return missing;
+}
+
 interface AppState {
   snapshot: NativeSnapshot;
   permissions: PermissionStatus;
   canScheduleExactAlarms: boolean;
   installedApps: InstalledAppInfo[];
+  lastInstalledAppsVersion: number;
   dailyUsage: DailyAppUsage[];
   weeklyUsage: Array<{ date: string; minutes: number }>;
   updateInfo: UpdateCheckResult | null;
+  updateExpiry: UpdateExpiryStatus | null;
   autoUpdateStatus: AutoUpdateStatus;
   alarms: WakeAlarm[];
   ringingAlarm: RingingAlarmState | null;
@@ -59,15 +83,19 @@ interface AppState {
   drawerOpen: boolean;
   guideModalOpen: boolean;
   restrictedGuideOpen: boolean;
+  setupWizardOpen: boolean;
+  setupWizardReason: string | null;
   themeMode: 'system' | 'light' | 'dark';
   hydrating: boolean;
   lastHydratedAt: number;
+  lastSilentUpdateCheckMs: number;
 
   // Actions
   hydrateFromNative: () => Promise<void>;
   refreshPermissions: () => Promise<PermissionStatus>;
+  refreshUpdateExpiry: () => Promise<UpdateExpiryStatus | null>;
   refreshAlarmsAndStudentState: () => Promise<void>;
-  loadInstalledApps: () => Promise<void>;
+  loadInstalledApps: (force?: boolean) => Promise<void>;
   checkUpdates: (silent?: boolean) => Promise<UpdateCheckResult | null>;
   runBackgroundAutoUpdateCheck: () => Promise<void>;
   runAutoUpdateCheck: () => Promise<{ prompted: boolean; needsInstallPermission: boolean; readyVersionName: string }>;
@@ -82,6 +110,8 @@ interface AppState {
   setDrawerOpen: (open: boolean) => void;
   setGuideModalOpen: (open: boolean) => void;
   setRestrictedGuideOpen: (open: boolean) => void;
+  openSetupWizard: (reason?: string | null) => void;
+  closeSetupWizard: () => void;
   setThemeMode: (mode: 'system' | 'light' | 'dark') => void;
 }
 
@@ -120,9 +150,11 @@ export const useStore = create<AppState>()(
       permissions: INITIAL_PERMISSIONS,
       canScheduleExactAlarms: true,
       installedApps: [],
+      lastInstalledAppsVersion: 0,
       dailyUsage: [],
       weeklyUsage: [],
       updateInfo: null,
+      updateExpiry: null,
       autoUpdateStatus: INITIAL_AUTO_UPDATE,
       alarms: [],
       ringingAlarm: null,
@@ -134,14 +166,17 @@ export const useStore = create<AppState>()(
       drawerOpen: false,
       guideModalOpen: false,
       restrictedGuideOpen: false,
+      setupWizardOpen: false,
+      setupWizardReason: null,
       themeMode: 'system',
       hydrating: false,
       lastHydratedAt: 0,
+      lastSilentUpdateCheckMs: 0,
 
       hydrateFromNative: async () => {
         set({ hydrating: true });
         try {
-          const [perms, snap, daily, weekly, alarms, ringing, ping, routines, exactOk, autoUpd] =
+          const [perms, snap, daily, weekly, alarms, ringing, ping, routines, exactOk, autoUpd, expiry] =
             await Promise.all([
               checkPermissions(),
               getNativeSnapshot(),
@@ -153,6 +188,7 @@ export const useStore = create<AppState>()(
               getStudentRoutines(),
               checkCanScheduleExactAlarms(),
               getAutoUpdateStatus(),
+              getUpdateExpiryStatus(),
             ]);
 
           if (
@@ -165,10 +201,14 @@ export const useStore = create<AppState>()(
             startBlockingService().catch(() => {});
           }
 
+          const prevAppsVer = get().lastInstalledAppsVersion;
+          const nextAppsVer = snap.installedAppsVersion ?? prevAppsVer;
+
           set((state) => ({
             permissions: perms,
             canScheduleExactAlarms: exactOk,
             snapshot: isAndroidNative ? snap : { ...state.snapshot, ...snap, plan: state.snapshot.plan },
+            lastInstalledAppsVersion: nextAppsVer,
             dailyUsage: daily,
             weeklyUsage: weekly,
             alarms,
@@ -176,8 +216,14 @@ export const useStore = create<AppState>()(
             studyPing: ping,
             routines,
             autoUpdateStatus: autoUpd,
+            updateExpiry: expiry,
             lastHydratedAt: Date.now(),
           }));
+
+          // Automatically refresh installed apps whenever an app was installed or uninstalled!
+          if (prevAppsVer > 0 && nextAppsVer !== prevAppsVer) {
+            get().loadInstalledApps(true).catch(() => {});
+          }
         } finally {
           set({ hydrating: false });
         }
@@ -192,6 +238,16 @@ export const useStore = create<AppState>()(
         return perms;
       },
 
+      refreshUpdateExpiry: async () => {
+        try {
+          const expiry = await getUpdateExpiryStatus();
+          set({ updateExpiry: expiry });
+          return expiry;
+        } catch {
+          return null;
+        }
+      },
+
       refreshAlarmsAndStudentState: async () => {
         const [alarms, ringing, ping, routines] = await Promise.all([
           getStudentAlarms(),
@@ -202,8 +258,8 @@ export const useStore = create<AppState>()(
         set({ alarms, ringingAlarm: ringing, studyPing: ping, routines });
       },
 
-      loadInstalledApps: async () => {
-        if (get().installedApps.length > 0) return;
+      loadInstalledApps: async (force = false) => {
+        if (!force && get().installedApps.length > 0) return;
         const apps = await getInstalledApps();
         apps.sort((a, b) => {
           if (a.isSocial !== b.isSocial) return a.isSocial ? -1 : 1;
@@ -212,13 +268,23 @@ export const useStore = create<AppState>()(
         set({ installedApps: apps });
       },
 
-      checkUpdates: async () => {
+      checkUpdates: async (silent = false) => {
+        const now = Date.now();
+        if (silent && now - get().lastSilentUpdateCheckMs < 60 * 60 * 1000) {
+          return get().updateInfo;
+        }
         try {
-          const [res, autoUpd] = await Promise.all([
+          const [res, autoUpd, expiry] = await Promise.all([
             checkForAppUpdates(),
             getAutoUpdateStatus(),
+            getUpdateExpiryStatus(),
           ]);
-          set({ updateInfo: res, autoUpdateStatus: autoUpd });
+          set({
+            updateInfo: res,
+            autoUpdateStatus: autoUpd,
+            updateExpiry: expiry,
+            ...(silent ? { lastSilentUpdateCheckMs: now } : {}),
+          });
           return res;
         } catch {
           return null;
@@ -228,8 +294,11 @@ export const useStore = create<AppState>()(
       runBackgroundAutoUpdateCheck: async () => {
         try {
           await checkAutoUpdateBackground();
-          const autoUpd = await getAutoUpdateStatus();
-          set({ autoUpdateStatus: autoUpd });
+          const [autoUpd, expiry] = await Promise.all([
+            getAutoUpdateStatus(),
+            getUpdateExpiryStatus(),
+          ]);
+          set({ autoUpdateStatus: autoUpd, updateExpiry: expiry });
         } catch {
           // Ignore network errors silently
         }
@@ -237,8 +306,11 @@ export const useStore = create<AppState>()(
 
       runAutoUpdateCheck: async () => {
         const res = await triggerAutoUpdateCheckAndInstall();
-        const autoUpd = await getAutoUpdateStatus();
-        set({ autoUpdateStatus: autoUpd });
+        const [autoUpd, expiry] = await Promise.all([
+          getAutoUpdateStatus(),
+          getUpdateExpiryStatus(),
+        ]);
+        set({ autoUpdateStatus: autoUpd, updateExpiry: expiry });
         return res;
       },
 
@@ -322,6 +394,10 @@ export const useStore = create<AppState>()(
       setDrawerOpen: (open: boolean) => set({ drawerOpen: open }),
       setGuideModalOpen: (open: boolean) => set({ guideModalOpen: open }),
       setRestrictedGuideOpen: (open: boolean) => set({ restrictedGuideOpen: open }),
+      openSetupWizard: (reason = null) =>
+        set({ setupWizardOpen: true, setupWizardReason: reason ?? null }),
+      closeSetupWizard: () =>
+        set({ setupWizardOpen: false, setupWizardReason: null }),
       setThemeMode: (mode: 'system' | 'light' | 'dark') => set({ themeMode: mode }),
     }),
     {

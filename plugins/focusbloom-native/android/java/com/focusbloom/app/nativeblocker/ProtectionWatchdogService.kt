@@ -263,18 +263,17 @@ class ProtectionWatchdogService : Service() {
 
     private val packageAddedReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action != Intent.ACTION_PACKAGE_ADDED) return
-            val addedPkg = intent.data?.schemeSpecificPart ?: return
-            val plan = BlockerEngine.getPlan(context) ?: return
-            if (plan.isLocked && plan.blockAllSocial) {
-                val label = try {
-                    val ai = context.packageManager.getApplicationInfo(addedPkg, 0)
-                    context.packageManager.getApplicationLabel(ai)?.toString()
-                } catch (_: Exception) {
-                    null
+            val action = intent.action ?: return
+            val pkg = intent.data?.schemeSpecificPart ?: return
+            val replacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
+            when (action) {
+                Intent.ACTION_PACKAGE_REMOVED,
+                Intent.ACTION_PACKAGE_FULLY_REMOVED -> {
+                    BlockerEngine.onPackageRemoved(context, pkg, replacing)
                 }
-                if (SocialCatalog.matchesSocialHeuristic(addedPkg, label)) {
-                    FocusBloomDeviceAdmin.suspendPackageIfOwner(context, addedPkg)
+                Intent.ACTION_PACKAGE_ADDED,
+                Intent.ACTION_PACKAGE_REPLACED -> {
+                    BlockerEngine.onPackageAdded(context, pkg, replacing)
                 }
             }
         }
@@ -294,7 +293,11 @@ class ProtectionWatchdogService : Service() {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_USER_PRESENT)
         }
-        val pkgFilter = IntentFilter(Intent.ACTION_PACKAGE_ADDED).apply {
+        val pkgFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_FULLY_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
             addDataScheme("package")
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -319,7 +322,7 @@ class ProtectionWatchdogService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (BlockerEngine.isPlanActivelyLocked(this)) {
+        if (BlockerEngine.isStrictProtectionActive(this)) {
             scheduleFallbackHeartbeat(this, 3_000L)
         }
         super.onTaskRemoved(rootIntent)
@@ -343,7 +346,7 @@ class ProtectionWatchdogService : Service() {
             }
             packageReceiverRegistered = false
         }
-        if (BlockerEngine.isPlanActivelyLocked(this)) {
+        if (BlockerEngine.isStrictProtectionActive(this)) {
             scheduleFallbackHeartbeat(this, 5_000L)
         }
         super.onDestroy()
@@ -434,7 +437,7 @@ class ProtectionWatchdogService : Service() {
     }
 
     private fun checkAccessibilityHealth() {
-        if (!BlockerEngine.isPlanActivelyLocked(this)) return
+        if (!BlockerEngine.isStrictProtectionActive(this)) return
         val settingEnabled = try {
             val services = Settings.Secure.getString(
                 contentResolver,

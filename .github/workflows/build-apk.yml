@@ -104,13 +104,16 @@ jobs:
           SHA256=$(sha256sum focusbloom-release.apk | awk '{print $1}')
           VERSION=$(node -p "require('./app.json').expo.version")
           VERSION_CODE=$(node -p "require('./app.json').expo.android.versionCode")
+          PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           echo "$SHA256  focusbloom-release.apk" > focusbloom-release.apk.sha256
           cat <<EOF > manifest.json
           {
             "version": "$VERSION",
             "versionCode": $VERSION_CODE,
             "sha256": "$SHA256",
-            "apkFileName": "focusbloom-release.apk"
+            "apkFileName": "focusbloom-release.apk",
+            "publishedAt": "$PUBLISHED_AT",
+            "isRollback": false
           }
           EOF
           cat manifest.json

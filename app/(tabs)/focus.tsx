@@ -633,7 +633,10 @@ export default function FocusScreen() {
                       title="Test Ring"
                       size="sm"
                       variant="outline"
-                      onPress={() => testRingStudentAlarm(alarm.id)}
+                      onPress={async () => {
+                        await testRingStudentAlarm(alarm.id);
+                        await refreshAlarmsAndStudentState();
+                      }}
                     />
                     <Button
                       title="Delete"
@@ -884,14 +887,18 @@ export default function FocusScreen() {
                   style={{ flex: 1 }}
                   facing="back"
                   barcodeScannerSettings={{
-                    barcodeTypes: ['qr', 'ean13', 'ean8', 'code128', 'upc_a', 'upc_e'],
+                    barcodeTypes: ['qr', 'ean13', 'ean8', 'upc_a', 'upc_e', 'code128', 'code39'],
+                  }}
+                  onMountError={() => {
+                    setInlineQrMode(false);
+                    Alert.alert('Camera Error', 'Could not start camera preview. Please try again.');
                   }}
                   onBarcodeScanned={(scan) => {
                     if (qrRegisterLockRef.current || !scan.data) return;
                     qrRegisterLockRef.current = true;
                     setAlarmQrValue(scan.data);
                     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-                    setInlineQrMode(false);
+                    setTimeout(() => setInlineQrMode(false), 80);
                   }}
                 />
               </View>
@@ -1032,7 +1039,7 @@ export default function FocusScreen() {
                         label: 'Problems count',
                         value: alarmMissionCount,
                         min: 1,
-                        max: 10,
+                        max: 8,
                       },
                     ]}
                     onChange={(_, v) => setAlarmMissionCount(v)}

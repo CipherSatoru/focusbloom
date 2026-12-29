@@ -9,6 +9,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
@@ -17,22 +18,29 @@ import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import com.focusbloom.app.R
 
 /**
- * BlockOverlayManager — Full-screen calm native Android blocking overlay.
+ * BlockOverlayManager — Full-screen calm native Android blocking overlay +
+ * compact non-blocking top banner for in-browser blocked tab redirects.
  *
  * Anti-AI & Zero-Loophole guarantees:
  * - NO "Ignore" button, NO "5 more minutes" button, NO emojis.
  * - Matches FocusBloom's exact Material 3 / Gemini light (#F0F4F9) & dark (#131314)
  *   WCAG AA palette, clean sans-serif display heading, pill CTA, and botanical shield icon.
- * - Single action: "Return to Focus" (sends user cleanly back to Home screen).
+ * - Full-screen overlay has a single action: "Return to Focus" (sends user cleanly back to Home screen).
+ * - Web tab redirects use `showBriefBanner(...)` (`FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE`) so
+ *   FocusBloom closes/replaces the blocked tab without locking the user out of their browser.
  */
 object BlockOverlayManager {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var currentOverlay: View? = null
-    private var lastShownMs: Long = 0L
+    private var currentBanner: View? = null
+    private var bannerDismissRunnable: Runnable? = null
+    private var lastShownElapsedMs: Long = 0L
+    private var lastBannerElapsedMs: Long = 0L
 
     fun show(
         context: Context,
@@ -44,15 +52,16 @@ object BlockOverlayManager {
     ) {
         mainHandler.post {
             try {
-                val now = System.currentTimeMillis()
-                if (currentOverlay != null && now - lastShownMs < 600L) return@post
-                lastShownMs = now
+                val now = SystemClock.elapsedRealtime()
+                if (currentOverlay != null && now - lastShownElapsedMs < 600L) return@post
+                lastShownElapsedMs = now
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
                     onReturnHome()
                     return@post
                 }
                 dismissImmediate(context)
+                dismissBannerImmediate(context)
 
                 val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
                 val isDark = resolveIsDark(context)
@@ -226,13 +235,157 @@ object BlockOverlayManager {
         }
     }
 
+    /**
+     * Non-blocking, auto-dismissing top pill banner for in-browser blocked tab replacements.
+     * Uses WRAP_CONTENT width + FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE so browser toolbar edges stay tappable.
+     */
+    fun showBriefBanner(
+        context: Context,
+        title: String,
+        subtitle: String,
+        durationMs: Long = 2600L
+    ) {
+        mainHandler.post {
+            try {
+                val now = SystemClock.elapsedRealtime()
+                if (currentBanner != null && now - lastBannerElapsedMs < 500L) return@post
+                lastBannerElapsedMs = now
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
+                    Toast.makeText(context.applicationContext, "$title — $subtitle", Toast.LENGTH_SHORT).show()
+                    return@post
+                }
+
+                dismissBannerImmediate(context)
+
+                val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                val isDark = resolveIsDark(context)
+                val pillBg = Color.parseColor(if (isDark) "#1E1F20" else "#FFFFFF")
+                val pillBorder = Color.parseColor(if (isDark) "#333537" else "#D3DCE6")
+                val inkPrimary = Color.parseColor(if (isDark) "#E3E3E3" else "#1F1F1F")
+                val inkSecondary = Color.parseColor(if (isDark) "#C4C7C5" else "#444746")
+                val accentInk = Color.parseColor(if (isDark) "#8AB4F8" else "#1A73E8")
+
+                fun dp(value: Int): Int = TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_DIP,
+                    value.toFloat(),
+                    context.resources.displayMetrics
+                ).toInt()
+
+                val statusBarResId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+                val statusBarPx = if (statusBarResId > 0) {
+                    context.resources.getDimensionPixelSize(statusBarResId)
+                } else {
+                    dp(32)
+                }
+
+                val pill = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(16), dp(11), dp(16), dp(11))
+                    elevation = dp(6).toFloat()
+                    background = GradientDrawable().apply {
+                        setColor(pillBg)
+                        cornerRadius = dp(22).toFloat()
+                        setStroke(dp(1), pillBorder)
+                    }
+                }
+
+                val iconView = ImageView(context).apply {
+                    setImageResource(R.drawable.ic_focus_shield)
+                    setColorFilter(accentInk)
+                    layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply {
+                        marginEnd = dp(12)
+                    }
+                }
+
+                val textCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+                val titleView = TextView(context).apply {
+                    text = title
+                    setTextColor(inkPrimary)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                }
+                val subView = TextView(context).apply {
+                    text = subtitle
+                    setTextColor(inkSecondary)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    typeface = Typeface.SANS_SERIF
+                }
+                textCol.addView(titleView)
+                textCol.addView(subView)
+                pill.addView(iconView)
+                pill.addView(textCol)
+
+                val container = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    clipToPadding = false
+                    setPadding(dp(14), dp(8), dp(14), dp(12))
+                    addView(pill, LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ))
+                }
+
+                val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WindowManager.LayoutParams.TYPE_PHONE
+                }
+
+                val params = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    overlayType,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    y = statusBarPx + dp(6)
+                }
+
+                wm.addView(container, params)
+                currentBanner = container
+                val dismissTask = Runnable { dismissBannerImmediate(context) }
+                bannerDismissRunnable = dismissTask
+                mainHandler.postDelayed(dismissTask, durationMs)
+            } catch (_: Exception) {
+                try {
+                    Toast.makeText(context.applicationContext, "$title — $subtitle", Toast.LENGTH_SHORT).show()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
     fun dismiss(context: Context) {
-        mainHandler.post { dismissImmediate(context) }
+        mainHandler.post {
+            dismissImmediate(context)
+            dismissBannerImmediate(context)
+        }
     }
 
     private fun dismissImmediate(context: Context) {
         val view = currentOverlay ?: return
         currentOverlay = null
+        try {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            wm.removeView(view)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun dismissBannerImmediate(context: Context) {
+        bannerDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+        bannerDismissRunnable = null
+        val view = currentBanner ?: return
+        currentBanner = null
         try {
             val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
             wm.removeView(view)

@@ -350,19 +350,25 @@ export function computeShieldLevel(perms: PermissionStatus): {
   activeCount: number;
   totalCore: number;
 } {
-  const core = [perms.accessibility, perms.usageAccess, perms.overlay, perms.deviceAdmin];
+  const core = [
+    perms.accessibility,
+    perms.usageAccess,
+    perms.overlay,
+    perms.deviceAdmin,
+    perms.batteryOptimizationExempt,
+  ];
   const activeCount = core.filter(Boolean).length;
 
   if (perms.deviceOwner && perms.accessibility && perms.usageAccess) {
-    return { level: 'computer_proof', label: 'Computer-Proof', activeCount, totalCore: 4 };
+    return { level: 'computer_proof', label: 'Computer-Proof', activeCount, totalCore: 5 };
   }
-  if (activeCount === 4) {
-    return { level: 'strict', label: 'Strict Shield', activeCount, totalCore: 4 };
+  if (activeCount === 5) {
+    return { level: 'strict', label: 'Strict Shield', activeCount, totalCore: 5 };
   }
-  if (perms.accessibility && perms.usageAccess) {
-    return { level: 'standard', label: 'Active Shield', activeCount, totalCore: 4 };
+  if (perms.accessibility && perms.usageAccess && perms.overlay) {
+    return { level: 'standard', label: 'Active Shield', activeCount, totalCore: 5 };
   }
-  return { level: 'setup', label: 'Setup Needed', activeCount, totalCore: 4 };
+  return { level: 'setup', label: 'Setup Needed', activeCount, totalCore: 5 };
 }
 
 export function buildPlainEnglishPlanSummary(params: {

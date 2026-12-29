@@ -24,7 +24,7 @@ import {
   ChevronDownIcon,
   LockIcon,
 } from '@/components/icons/Icons';
-import { useStore } from '@/store';
+import { hasAllCoreProtections, useStore } from '@/store';
 import type { UpdateDownloadProgress } from '@/types';
 import {
   clearDeviceOwner,
@@ -62,13 +62,15 @@ export default function SettingsScreen() {
   const canScheduleExactAlarms = useStore((s) => s.canScheduleExactAlarms);
   const snapshot = useStore((s) => s.snapshot);
   const updateInfo = useStore((s) => s.updateInfo);
+  const updateExpiry = useStore((s) => s.updateExpiry);
   const autoUpdateStatus = useStore((s) => s.autoUpdateStatus);
   const refreshPermissions = useStore((s) => s.refreshPermissions);
   const checkUpdates = useStore((s) => s.checkUpdates);
   const hydrateFromNative = useStore((s) => s.hydrateFromNative);
   const setGuideModalOpen = useStore((s) => s.setGuideModalOpen);
+  const openSetupWizard = useStore((s) => s.openSetupWizard);
 
-  const [versionText, setVersionText] = useState('2.2.1');
+  const [versionText, setVersionText] = useState('2.3.0');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<UpdateDownloadProgress | null>(null);
@@ -238,8 +240,28 @@ export default function SettingsScreen() {
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
       >
+        {!hasAllCoreProtections(permissions) && (
+          <Card variant="accent" padding="md" style={styles.gap}>
+            <View style={styles.rowBetween}>
+              <View style={{ flex: 1, marginRight: 10 }}>
+                <Text style={[styles.bodyMedium, { color: colors.primaryText }]}>
+                  Use Guided 1-Tap Setup
+                </Text>
+                <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 2 }]}>
+                  Automatically opens each exact Android toggle for you and advances step-by-step.
+                </Text>
+              </View>
+              <Button
+                title="Start"
+                size="sm"
+                onPress={() => openSetupWizard('Enable all 5 protections step-by-step.')}
+              />
+            </View>
+          </Card>
+        )}
+
         {/* Core Shields */}
-        <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>CORE SHIELDS (4)</Text>
+        <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>CORE SHIELDS (5)</Text>
         <Card padding="md" style={styles.gap}>
           {renderPermRow(
             'Focus Shield (Accessibility)',
@@ -270,6 +292,16 @@ export default function SettingsScreen() {
             permissions.overlay,
             async () => {
               await openOverlaySettings();
+              await refreshPermissions();
+            }
+          )}
+          <View style={[styles.divider, { backgroundColor: colors.border }]} />
+          {renderPermRow(
+            'Keep Running in Background (Battery)',
+            'Stops Android from killing FocusBloom’s timers or wake-up alarms in the background.',
+            permissions.batteryOptimizationExempt,
+            async () => {
+              await requestBatteryOptimizationExemption();
               await refreshPermissions();
             }
           )}
@@ -342,10 +374,14 @@ export default function SettingsScreen() {
               <DownloadIcon size={18} color={colors.primaryText} />
               <View style={{ flex: 1 }}>
                 <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
-                  Auto-download & install new releases
+                  Auto-download latest release (incl. rollbacks)
                 </Text>
                 <Text style={[styles.caption, { color: colors.textSecondary }]}>
-                  Current: v{versionText}. Every update is verified automatically for authenticity in the background.
+                  {updateExpiry?.hasPendingUpdate
+                    ? updateExpiry.isRollback
+                      ? `Current: v${versionText} · Stable rollback v${updateExpiry.targetVersion} available (required within ${updateExpiry.daysRemaining}d).`
+                      : `Current: v${versionText} · v${updateExpiry.targetVersion} ready (required within ${updateExpiry.daysRemaining}d).`
+                    : `Current: v${versionText}. Tracks latest release (including rollbacks); old versions expire 14 days after a newer release.`}
                 </Text>
               </View>
             </View>
@@ -361,7 +397,11 @@ export default function SettingsScreen() {
             <View style={{ marginBottom: 12 }}>
               <ProgressBar progress={downloadProgress.progress / 100} height={7} />
               <Text style={[styles.caption, { color: colors.textMuted, marginTop: 4 }]}>
-                {downloadProgress.stage} · {downloadProgress.progress}%
+                {downloadProgress.stage === 'verifying'
+                  ? 'Verifying update security…'
+                  : downloadProgress.stage === 'installing'
+                    ? 'Opening Android installer…'
+                    : `Downloading verified update… ${Math.round(downloadProgress.progress)}%`}
               </Text>
             </View>
           )}
@@ -390,7 +430,9 @@ export default function SettingsScreen() {
                 title={
                   autoUpdateStatus.hasReadyApk
                     ? `Install v${autoUpdateStatus.readyVersionName}`
-                    : `Download v${updateInfo?.latestVersion}`
+                    : updateInfo?.isRollback
+                      ? `Rollback to v${updateInfo.latestVersion}`
+                      : `Download v${updateInfo?.latestVersion}`
                 }
                 size="sm"
                 loading={installingUpdate}
@@ -413,7 +455,7 @@ export default function SettingsScreen() {
               Extra Shields & Alarms Reliability
             </Text>
             <Text style={[styles.caption, { color: colors.textMuted }]}>
-              Notification silence, website shield, battery & exact alarms
+              Notification silence, website shield, alerts & exact alarms
             </Text>
           </View>
           <View style={{ transform: [{ rotate: showExtraShields ? '180deg' : '0deg' }] }}>
@@ -446,15 +488,11 @@ export default function SettingsScreen() {
             )}
             <View style={[styles.divider, { backgroundColor: colors.border }]} />
             {renderPermRow(
-              'Battery Unrestricted & Alerts',
-              'Keeps focus timers and wake-up alarms reliable in background.',
-              permissions.batteryOptimizationExempt && permissions.postNotifications,
+              'Protection & Check-In Alerts (Notifications)',
+              'Shows study check-in pings, wake-up alarm banners, and shield status.',
+              permissions.postNotifications,
               async () => {
-                if (!permissions.postNotifications) {
-                  await requestPostNotificationsPermission();
-                } else {
-                  await requestBatteryOptimizationExemption();
-                }
+                await requestPostNotificationsPermission();
                 await refreshPermissions();
               }
             )}
