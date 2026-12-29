@@ -30,6 +30,7 @@ class FocusBloomBootReceiver : BroadcastReceiver() {
             ACTION_WATCHDOG_HEARTBEAT -> {
                 if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
                     BlockerEngine.revokeSelfUpdateWindow(context)
+                    AppUpdaterModule.cancelUpdateReadyNotificationStatic(context)
                 }
                 BlockerEngine.reconcileTimeAndRollover(context)
                 BlockerEngine.triggerAsyncNetworkTimeCheck(context)

@@ -481,7 +481,7 @@ export async function openExactAlarmSettings(): Promise<boolean> {
 
 export async function getCurrentAppVersion(): Promise<{ versionName: string; versionCode: number }> {
   if (!isAndroidNative || !AppUpdater) {
-    return { versionName: '2.3.0', versionCode: 7 };
+    return { versionName: '2.3.1', versionCode: 8 };
   }
   return AppUpdater.getCurrentVersion();
 }
@@ -496,8 +496,8 @@ export async function getUpdateExpiryStatus(): Promise<UpdateExpiryStatus> {
       targetVersionCode: -1,
       daysRemaining: 14,
       msRemaining: 14 * 86_400_000,
-      currentVersion: '2.3.0',
-      currentVersionCode: 7,
+      currentVersion: '2.3.1',
+      currentVersionCode: 8,
       canInstallNow: true,
     };
   }
@@ -513,8 +513,8 @@ export async function checkForAppUpdates(): Promise<UpdateCheckResult> {
       mandatoryExpired: false,
       daysUntilMandatory: 14,
       requiresManualDowngrade: false,
-      currentVersion: '2.3.0',
-      latestVersion: '2.3.0',
+      currentVersion: '2.3.1',
+      latestVersion: '2.3.1',
       apkSizeBytes: 0,
       releaseNotes: '',
       hasChecksum: true,
@@ -526,8 +526,18 @@ export async function checkForAppUpdates(): Promise<UpdateCheckResult> {
   return AppUpdater.checkForUpdates();
 }
 
+export async function getActiveDownloadStatus(): Promise<UpdateDownloadProgress | null> {
+  if (!isAndroidNative || !AppUpdater?.getActiveDownloadStatus) return null;
+  try {
+    return await AppUpdater.getActiveDownloadStatus();
+  } catch {
+    return null;
+  }
+}
+
 export async function downloadAndInstallUpdate(): Promise<{
   success: boolean;
+  startedInBackground?: boolean;
   needsInstallPermission: boolean;
   requiresManualRollback?: boolean;
   message: string;
@@ -535,6 +545,7 @@ export async function downloadAndInstallUpdate(): Promise<{
   if (!isAndroidNative || !AppUpdater) {
     return {
       success: false,
+      startedInBackground: false,
       needsInstallPermission: false,
       requiresManualRollback: false,
       message: 'Only available on Android.',

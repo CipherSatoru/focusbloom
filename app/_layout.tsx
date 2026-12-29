@@ -4,6 +4,7 @@ import { Stack, usePathname, useRouter } from 'expo-router';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
 import { useStore } from '@/store';
+import { subscribeUpdateDownloadProgress } from '@/native/FocusNative';
 import { AppDrawer } from '@/components/AppDrawer';
 import { OnboardingGuide } from '@/components/OnboardingGuide';
 import { RestrictedSettingsGuideModal } from '@/components/RestrictedSettingsGuideModal';
@@ -18,6 +19,8 @@ function RootNavigator() {
   const loadInstalledApps = useStore((s) => s.loadInstalledApps);
   const checkUpdates = useStore((s) => s.checkUpdates);
   const runBackgroundAutoUpdateCheck = useStore((s) => s.runBackgroundAutoUpdateCheck);
+  const setUpdateDownload = useStore((s) => s.setUpdateDownload);
+  const syncActiveDownloadStatus = useStore((s) => s.syncActiveDownloadStatus);
   const ringingAlarm = useStore((s) => s.ringingAlarm);
   const restrictedGuideOpen = useStore((s) => s.restrictedGuideOpen);
   const setRestrictedGuideOpen = useStore((s) => s.setRestrictedGuideOpen);
@@ -26,14 +29,20 @@ function RootNavigator() {
   useEffect(() => {
     hydrateFromNative();
     loadInstalledApps(false);
+    syncActiveDownloadStatus().catch(() => {});
     // Silently check and stage updates in background (60-min client cooldown; never auto-pops OS installer)
     checkUpdates(true).catch(() => {});
     runBackgroundAutoUpdateCheck().catch(() => {});
+
+    const unsubDownload = subscribeUpdateDownloadProgress((progress) => {
+      setUpdateDownload(progress);
+    });
 
     const sub = AppState.addEventListener('change', (nextState) => {
       if (appStateRef.current.match(/inactive|background/) && nextState === 'active') {
         hydrateFromNative();
         loadInstalledApps(false).catch(() => {});
+        syncActiveDownloadStatus().catch(() => {});
         checkUpdates(true).catch(() => {});
         runBackgroundAutoUpdateCheck().catch(() => {});
       }
@@ -47,6 +56,7 @@ function RootNavigator() {
     }, 5000);
 
     return () => {
+      unsubDownload();
       sub.remove();
       clearInterval(interval);
     };
@@ -55,6 +65,8 @@ function RootNavigator() {
     loadInstalledApps,
     checkUpdates,
     runBackgroundAutoUpdateCheck,
+    setUpdateDownload,
+    syncActiveDownloadStatus,
   ]);
 
   const pushingAlarmRef = useRef(false);

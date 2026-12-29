@@ -14,6 +14,7 @@ import type {
   StudentRoutines,
   StudyPingConfig,
   UpdateCheckResult,
+  UpdateDownloadProgress,
   UpdateExpiryStatus,
   WakeAlarm,
 } from '@/types';
@@ -27,6 +28,7 @@ import {
   checkForAppUpdates,
   checkPermissions,
   claimDailyQuestXp,
+  getActiveDownloadStatus,
   getAutoUpdateStatus,
   getDailyAppUsage,
   getInstalledApps,
@@ -73,6 +75,7 @@ interface AppState {
   updateInfo: UpdateCheckResult | null;
   updateExpiry: UpdateExpiryStatus | null;
   autoUpdateStatus: AutoUpdateStatus;
+  updateDownload: UpdateDownloadProgress | null;
   alarms: WakeAlarm[];
   ringingAlarm: RingingAlarmState | null;
   studyPing: StudyPingConfig;
@@ -97,6 +100,8 @@ interface AppState {
   refreshAlarmsAndStudentState: () => Promise<void>;
   loadInstalledApps: (force?: boolean) => Promise<void>;
   checkUpdates: (silent?: boolean) => Promise<UpdateCheckResult | null>;
+  setUpdateDownload: (progress: UpdateDownloadProgress | null) => void;
+  syncActiveDownloadStatus: () => Promise<UpdateDownloadProgress | null>;
   runBackgroundAutoUpdateCheck: () => Promise<void>;
   runAutoUpdateCheck: () => Promise<{ prompted: boolean; needsInstallPermission: boolean; readyVersionName: string }>;
   addHabit: (name: string) => void;
@@ -156,6 +161,7 @@ export const useStore = create<AppState>()(
       updateInfo: null,
       updateExpiry: null,
       autoUpdateStatus: INITIAL_AUTO_UPDATE,
+      updateDownload: null,
       alarms: [],
       ringingAlarm: null,
       studyPing: EMPTY_STUDY_PING,
@@ -176,7 +182,7 @@ export const useStore = create<AppState>()(
       hydrateFromNative: async () => {
         set({ hydrating: true });
         try {
-          const [perms, snap, daily, weekly, alarms, ringing, ping, routines, exactOk, autoUpd, expiry] =
+          const [perms, snap, daily, weekly, alarms, ringing, ping, routines, exactOk, autoUpd, expiry, activeDl] =
             await Promise.all([
               checkPermissions(),
               getNativeSnapshot(),
@@ -189,6 +195,7 @@ export const useStore = create<AppState>()(
               checkCanScheduleExactAlarms(),
               getAutoUpdateStatus(),
               getUpdateExpiryStatus(),
+              getActiveDownloadStatus(),
             ]);
 
           if (
@@ -217,6 +224,12 @@ export const useStore = create<AppState>()(
             routines,
             autoUpdateStatus: autoUpd,
             updateExpiry: expiry,
+            updateDownload:
+              activeDl && (activeDl.active || activeDl.stage === 'error')
+                ? activeDl
+                : state.updateDownload?.active
+                  ? activeDl
+                  : state.updateDownload,
             lastHydratedAt: Date.now(),
           }));
 
@@ -286,6 +299,34 @@ export const useStore = create<AppState>()(
             ...(silent ? { lastSilentUpdateCheckMs: now } : {}),
           });
           return res;
+        } catch {
+          return null;
+        }
+      },
+
+      setUpdateDownload: (progress) => {
+        set({ updateDownload: progress });
+        if (progress && (progress.stage === 'ready' || progress.stage === 'installing')) {
+          getAutoUpdateStatus()
+            .then((autoUpd) => set({ autoUpdateStatus: autoUpd }))
+            .catch(() => {});
+        }
+      },
+
+      syncActiveDownloadStatus: async () => {
+        try {
+          const [status, autoUpd] = await Promise.all([
+            getActiveDownloadStatus(),
+            getAutoUpdateStatus(),
+          ]);
+          set({
+            autoUpdateStatus: autoUpd,
+            updateDownload:
+              status && status.stage !== 'idle'
+                ? status
+                : null,
+          });
+          return status;
         } catch {
           return null;
         }

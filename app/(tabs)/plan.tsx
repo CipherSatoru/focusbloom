@@ -5,7 +5,6 @@ import {
   ScrollView,
   StyleSheet,
   TouchableOpacity,
-  Switch,
   TextInput,
   Alert,
   Modal,
@@ -20,8 +19,11 @@ import { ProgressBar } from '@/components/ui/ProgressBar';
 import { HoldToLockButton } from '@/components/ui/HoldToLockButton';
 import { AppAvatar } from '@/components/ui/AppAvatar';
 import { TimeDurationPicker } from '@/components/ui/TimeDurationPicker';
+import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import {
+  CalendarIcon,
   LockIcon,
+  MenuIcon,
   PlusIcon,
   TrashIcon,
   ChevronDownIcon,
@@ -94,6 +96,7 @@ export default function PlanScreen() {
   const [showAppPicker, setShowAppPicker] = useState(false);
   const [pickerFilter, setPickerFilter] = useState<'all' | 'social'>('all');
   const [appSearch, setAppSearch] = useState('');
+  const [showDurationSection, setShowDurationSection] = useState(!isLocked);
   const [showWebSection, setShowWebSection] = useState(false);
   const [showRoutinesSection, setShowRoutinesSection] = useState(false);
   const [showAdvancedSection, setShowAdvancedSection] = useState(false);
@@ -149,19 +152,25 @@ export default function PlanScreen() {
     return map;
   }, [installedApps]);
 
-  // STRICT: Only display apps the user explicitly put into their plan!
+  // STRICT: Only display installed apps the user put into their plan!
+  // Uninstalled apps remain silently stored in native memory (.fb_guard_vault + plan.rules)
+  // and automatically reappear with their exact limit & daily usage if reinstalled.
   const selectedAppRows = useMemo(() => {
     const uninstalledSet = new Set(snapshot.uninstalledGuardedPackages || []);
-    return Object.keys(rules).map((pkg) => ({
-      packageName: pkg,
-      name: installedByPkg[pkg]?.name || appNamesByPkg[pkg] || pkg.split('.').pop() || pkg,
-      icon: installedByPkg[pkg]?.icon || null,
-      limitSec: rules[pkg],
-      usedSec: snapshot.usageSecondsToday[pkg] || 0,
-      isLockedRule: Boolean(isLocked && existingPlan && pkg in existingPlan.rules),
-      isUninstalled:
-        uninstalledSet.has(pkg) || (installedApps.length > 0 && !installedByPkg[pkg]),
-    }));
+    return Object.keys(rules)
+      .filter((pkg) => {
+        const isUninstalled =
+          uninstalledSet.has(pkg) || (installedApps.length > 0 && !installedByPkg[pkg]);
+        return !isUninstalled;
+      })
+      .map((pkg) => ({
+        packageName: pkg,
+        name: installedByPkg[pkg]?.name || appNamesByPkg[pkg] || pkg.split('.').pop() || pkg,
+        icon: installedByPkg[pkg]?.icon || null,
+        limitSec: rules[pkg],
+        usedSec: snapshot.usageSecondsToday[pkg] || 0,
+        isLockedRule: Boolean(isLocked && existingPlan && pkg in existingPlan.rules),
+      }));
   }, [
     rules,
     installedByPkg,
@@ -314,18 +323,18 @@ export default function PlanScreen() {
       setNetworkDnsShield(false);
       return;
     }
+    setNetworkDnsShield(true);
     if (!permissions.vpnPrepared) {
       const granted = await enableDnsVpn();
       await refreshPermissions();
       if (!granted) {
+        setNetworkDnsShield(false);
         Alert.alert(
           'Local VPN Permission Needed',
           'Allow the local on-device VPN prompt to block social media domains across all apps. Your study sites stay fast and untouched.'
         );
-        return;
       }
     }
-    setNetworkDnsShield(true);
   };
 
   const handleUpdateRoutine = async (updates: {
@@ -334,18 +343,27 @@ export default function PlanScreen() {
     bedtimeEndMin?: number;
     morningLockEnabled?: boolean;
   }) => {
-    const nextBedtimeEnabled = updates.bedtimeEnabled ?? routines.bedtimeEnabled;
-    const nextStart = ((updates.bedtimeStartMin ?? routines.bedtimeStartMin) + 1440) % 1440;
-    const nextEnd = ((updates.bedtimeEndMin ?? routines.bedtimeEndMin) + 1440) % 1440;
-    const nextMorning = updates.morningLockEnabled ?? routines.morningLockEnabled;
+    const prevRoutines = useStore.getState().routines;
+    const nextBedtimeEnabled = updates.bedtimeEnabled ?? prevRoutines.bedtimeEnabled;
+    const nextStart = ((updates.bedtimeStartMin ?? prevRoutines.bedtimeStartMin) + 1440) % 1440;
+    const nextEnd = ((updates.bedtimeEndMin ?? prevRoutines.bedtimeEndMin) + 1440) % 1440;
+    const nextMorning = updates.morningLockEnabled ?? prevRoutines.morningLockEnabled;
+
+    useStore.setState((s) => ({
+      routines: {
+        ...s.routines,
+        bedtimeEnabled: nextBedtimeEnabled,
+        bedtimeStartMin: nextStart,
+        bedtimeEndMin: nextEnd,
+        morningLockEnabled: nextMorning,
+      },
+    }));
 
     const res = await saveStudentRoutines(nextBedtimeEnabled, nextStart, nextEnd, nextMorning);
     if (!res.success) {
+      useStore.setState({ routines: prevRoutines });
       Alert.alert('Locked Routine', res.message);
-      return;
     }
-    Haptics.selectionAsync().catch(() => {});
-    await hydrateFromNative();
   };
 
   const executeCommit = async (lockNow: boolean) => {
@@ -430,15 +448,23 @@ export default function PlanScreen() {
     await executeCommit(lockNow);
   };
 
+  const visibleRules = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const row of selectedAppRows) {
+      map[row.packageName] = row.limitSec;
+    }
+    return map;
+  }, [selectedAppRows]);
+
   const summaryText = useMemo(
     () =>
       buildPlainEnglishPlanSummary({
         durationDays,
         blockAllSocial,
-        rules,
+        rules: visibleRules,
         appNamesByPackage: appNamesByPkg,
       }),
-    [durationDays, blockAllSocial, rules, appNamesByPkg]
+    [durationDays, blockAllSocial, visibleRules, appNamesByPkg]
   );
 
   const filteredPickerApps = useMemo(() => {
@@ -566,6 +592,8 @@ export default function PlanScreen() {
               const maxLockedSec = getLockedMaxSecondsForApp(item.packageName);
               const maxLockedMins = maxLockedSec !== null ? Math.floor(maxLockedSec / 60) : 24 * 60;
 
+              const canManageRow = !(item.isLockedRule && maxLockedMins === 0);
+
               return (
                 <View
                   key={item.packageName}
@@ -578,10 +606,12 @@ export default function PlanScreen() {
                   ]}
                 >
                   <TouchableOpacity
-                    activeOpacity={0.75}
-                    onPress={() =>
-                      setEditingAppPkg(isExpanded ? null : item.packageName)
-                    }
+                    activeOpacity={canManageRow ? 0.75 : 1}
+                    onPress={() => {
+                      if (!canManageRow) return;
+                      Haptics.selectionAsync().catch(() => {});
+                      setEditingAppPkg(isExpanded ? null : item.packageName);
+                    }}
                     style={styles.rowBetween}
                   >
                     <View style={[styles.rowStart, { flex: 1, marginRight: 8 }]}>
@@ -594,17 +624,15 @@ export default function PlanScreen() {
                           {item.name}
                         </Text>
                         <Text style={[styles.microSub, { color: colors.textMuted }]}>
-                          {item.isUninstalled
-                            ? item.isLockedRule
-                              ? `Uninstalled · Locked rule & usage remembered if reinstalled`
-                              : 'Uninstalled · Remove or keep remembered if reinstalled'
-                            : item.isLockedRule
-                              ? maxLockedMins === 0
-                                ? 'Locked blocked'
-                                : `Locked max ${maxLockedMins}m/day${item.usedSec > 0 ? ` · ${formatDurationShort(item.usedSec)} used today` : ''}`
+                          {item.isLockedRule
+                            ? maxLockedMins === 0
+                              ? 'Locked blocked'
                               : item.usedSec > 0
-                                ? `${formatDurationShort(item.usedSec)} used today · Pick daily limit below`
-                                : 'Pick daily usage time or Block below'}
+                                ? `${formatDurationShort(item.usedSec)} used today · Max ${maxLockedMins}m`
+                                : `Locked max ${maxLockedMins}m/day`
+                            : item.usedSec > 0
+                              ? `${formatDurationShort(item.usedSec)} used today`
+                              : 'Tap menu to adjust or remove'}
                         </Text>
                       </View>
                     </View>
@@ -632,98 +660,74 @@ export default function PlanScreen() {
                         </Text>
                       </View>
 
-                      {!item.isLockedRule && (
+                      {canManageRow && (
                         <TouchableOpacity
-                          onPress={() => handleRemoveApp(item.packageName)}
-                          style={[styles.removeIconBtn, { backgroundColor: colors.dangerSoft }]}
-                          accessibilityLabel={`Remove ${item.name}`}
+                          onPress={() => {
+                            Haptics.selectionAsync().catch(() => {});
+                            setEditingAppPkg(isExpanded ? null : item.packageName);
+                          }}
+                          style={[
+                            styles.removeIconBtn,
+                            {
+                              backgroundColor: isExpanded
+                                ? colors.primarySoft
+                                : colors.surfaceAlt,
+                            },
+                          ]}
+                          accessibilityLabel={`Manage ${item.name}`}
                         >
-                          <TrashIcon size={14} color={colors.dangerText} />
+                          <MenuIcon
+                            size={15}
+                            color={isExpanded ? colors.primaryText : colors.textSecondary}
+                          />
                         </TouchableOpacity>
                       )}
                     </View>
                   </TouchableOpacity>
 
-                  {/* Always-visible Quick Usage Time Selector + Custom Type/Roll toggle */}
-                  {!(item.isLockedRule && maxLockedMins === 0) && (
-                    <View style={[styles.quickChipsRow, { marginTop: 10 }]}>
-                      {[0, 15, 30, 60].map((m) => {
-                        const disabledByLock = m > maxLockedMins;
-                        const selected = totalMins === m;
-                        return (
-                          <TouchableOpacity
-                            key={m}
-                            disabled={disabledByLock}
-                            onPress={() => handleUpdateAppSeconds(item.packageName, m * 60)}
-                            style={[
-                              styles.quickChip,
-                              {
-                                backgroundColor: selected
-                                  ? m === 0
-                                    ? colors.danger
-                                    : colors.primary
-                                  : colors.surfaceAlt,
-                                opacity: disabledByLock ? 0.35 : 1,
-                              },
-                            ]}
-                          >
-                            <Text
-                              style={[
-                                styles.quickChipText,
-                                {
-                                  color: selected
-                                    ? m === 0
-                                      ? colors.onDanger
-                                      : colors.onPrimary
-                                    : colors.textPrimary,
-                                },
-                              ]}
-                            >
-                              {m === 0 ? 'Block' : `${m}m`}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
-                      {(() => {
-                        const isCustomSelected = ![0, 15, 30, 60].includes(totalMins);
-                        return (
-                          <TouchableOpacity
-                            onPress={() =>
-                              setEditingAppPkg(isExpanded ? null : item.packageName)
-                            }
-                            style={[
-                              styles.quickChip,
-                              {
-                                backgroundColor: isCustomSelected
-                                  ? colors.primary
-                                  : isExpanded
-                                    ? colors.primarySoft
-                                    : colors.surfaceAlt,
-                              },
-                            ]}
-                          >
-                            <Text
-                              style={[
-                                styles.quickChipText,
-                                {
-                                  color: isCustomSelected
-                                    ? colors.onPrimary
-                                    : isExpanded
-                                      ? colors.primaryText
-                                      : colors.textSecondary,
-                                },
-                              ]}
-                            >
-                              {isExpanded ? 'Hide Custom' : 'Custom'}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })()}
-                    </View>
-                  )}
-
-                  {isExpanded && !(item.isLockedRule && maxLockedMins === 0) && (
+                  {/* Per-App Burger Menu Drawer: presets, exact custom picker & remove */}
+                  {isExpanded && canManageRow && (
                     <View style={styles.editorBox}>
+                      <View style={[styles.quickChipsRow, { marginBottom: 12 }]}>
+                        {[0, 15, 30, 60].map((m) => {
+                          const disabledByLock = m > maxLockedMins;
+                          const selected = totalMins === m;
+                          return (
+                            <TouchableOpacity
+                              key={m}
+                              disabled={disabledByLock}
+                              onPress={() => handleUpdateAppSeconds(item.packageName, m * 60)}
+                              style={[
+                                styles.quickChip,
+                                {
+                                  backgroundColor: selected
+                                    ? m === 0
+                                      ? colors.danger
+                                      : colors.primary
+                                    : colors.surfaceAlt,
+                                  opacity: disabledByLock ? 0.35 : 1,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.quickChipText,
+                                  {
+                                    color: selected
+                                      ? m === 0
+                                        ? colors.onDanger
+                                        : colors.onPrimary
+                                      : colors.textPrimary,
+                                  },
+                                ]}
+                              >
+                                {m === 0 ? 'Block' : `${m}m`}
+                              </Text>
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </View>
+
                       {/* Type or Roll Exact Hours & Minutes */}
                       <TimeDurationPicker
                         compact
@@ -753,6 +757,35 @@ export default function PlanScreen() {
                           handleUpdateAppSeconds(item.packageName, nextTotalMins * 60);
                         }}
                       />
+
+                      {!item.isLockedRule && (
+                        <TouchableOpacity
+                          onPress={() => {
+                            setEditingAppPkg(null);
+                            handleRemoveApp(item.packageName);
+                          }}
+                          style={[
+                            styles.rowStart,
+                            {
+                              marginTop: 12,
+                              justifyContent: 'center',
+                              paddingVertical: 9,
+                              borderRadius: 12,
+                              backgroundColor: colors.dangerSoft,
+                            },
+                          ]}
+                        >
+                          <TrashIcon size={14} color={colors.dangerText} />
+                          <Text
+                            style={[
+                              styles.quickChipText,
+                              { color: colors.dangerText },
+                            ]}
+                          >
+                            Remove from Plan
+                          </Text>
+                        </TouchableOpacity>
+                      )}
                     </View>
                   )}
                 </View>
@@ -761,100 +794,123 @@ export default function PlanScreen() {
           </Card>
         )}
 
-        {/* Section 2: Commitment Length (Type or Roll Days) */}
-        <Card padding="md" style={styles.gap}>
-          <Text style={[styles.cardTitle, { color: colors.textPrimary, marginBottom: 4 }]}>
-            Commitment Duration
-          </Text>
-          <Text style={[styles.caption, { color: colors.textSecondary, marginBottom: 12 }]}>
-            Type or roll any number of days (1–365). Locked plans can only be extended, never shortened.
-          </Text>
+        {/* Section 2: Collapsible Commitment Duration & Schedule */}
+        <TouchableOpacity
+          onPress={() => {
+            Haptics.selectionAsync().catch(() => {});
+            setShowDurationSection((v) => !v);
+          }}
+          activeOpacity={0.75}
+          style={[styles.accordionHeader, { backgroundColor: colors.surface }]}
+        >
+          <CalendarIcon size={18} color={colors.primaryText} />
+          <View style={{ flex: 1 }}>
+            <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
+              Commitment Duration
+            </Text>
+            <Text style={[styles.microSub, { color: colors.textMuted }]}>
+              {durationDays} {durationDays === 1 ? 'day' : 'days'} ·{' '}
+              {activeDays.length === 7 ? 'Every day' : `${activeDays.length} days/week`}
+              {isLocked ? ' · Extend only' : ''}
+            </Text>
+          </View>
+          <View style={{ transform: [{ rotate: showDurationSection ? '180deg' : '0deg' }] }}>
+            <ChevronDownIcon size={18} color={colors.textMuted} />
+          </View>
+        </TouchableOpacity>
 
-          <View style={[styles.quickChipsRow, { marginBottom: 12 }]}>
-            {[1, 7, 14, 30, 90].map((d) => {
-              const disabledByLock = isLocked && d < existingRemainingDays;
-              const selected = durationDays === d;
-              return (
-                <TouchableOpacity
-                  key={d}
-                  disabled={disabledByLock}
-                  onPress={() => {
-                    Haptics.selectionAsync().catch(() => {});
-                    setDurationDays(d);
-                    if (isLocked && d > existingRemainingDays) {
-                      setDurationExplicitlyExtended(true);
-                    }
-                  }}
-                  style={[
-                    styles.quickChip,
-                    {
-                      backgroundColor: selected ? colors.primary : colors.surfaceAlt,
-                      opacity: disabledByLock ? 0.35 : 1,
-                    },
-                  ]}
-                >
-                  <Text
+        {showDurationSection && (
+          <Card padding="md" style={styles.accordionBody}>
+            <Text style={[styles.caption, { color: colors.textSecondary, marginBottom: 12 }]}>
+              Type or roll any number of days (1–365). Locked plans can only be extended, never shortened.
+            </Text>
+
+            <View style={[styles.quickChipsRow, { marginBottom: 12 }]}>
+              {[1, 7, 14, 30, 90].map((d) => {
+                const disabledByLock = isLocked && d < existingRemainingDays;
+                const selected = durationDays === d;
+                return (
+                  <TouchableOpacity
+                    key={d}
+                    disabled={disabledByLock}
+                    onPress={() => {
+                      Haptics.selectionAsync().catch(() => {});
+                      setDurationDays(d);
+                      if (isLocked && d > existingRemainingDays) {
+                        setDurationExplicitlyExtended(true);
+                      }
+                    }}
                     style={[
-                      styles.quickChipText,
-                      { color: selected ? colors.onPrimary : colors.textPrimary },
+                      styles.quickChip,
+                      {
+                        backgroundColor: selected ? colors.primary : colors.surfaceAlt,
+                        opacity: disabledByLock ? 0.35 : 1,
+                      },
                     ]}
                   >
-                    {d === 1 ? '1d' : `${d}d`}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </View>
+                    <Text
+                      style={[
+                        styles.quickChipText,
+                        { color: selected ? colors.onPrimary : colors.textPrimary },
+                      ]}
+                    >
+                      {d === 1 ? '1d' : `${d}d`}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
 
-          <TimeDurationPicker
-            compact
-            fields={[
-              {
-                key: 'days',
-                label: 'Commitment Days',
-                value: durationDays,
-                min: isLocked ? existingRemainingDays : 1,
-                max: 365,
-              },
-            ]}
-            onChange={(_, val) => {
-              setDurationDays(val);
-              if (isLocked && val > existingRemainingDays) {
-                setDurationExplicitlyExtended(true);
-              }
-            }}
-          />
+            <TimeDurationPicker
+              compact
+              fields={[
+                {
+                  key: 'days',
+                  label: 'Commitment Days',
+                  value: durationDays,
+                  min: isLocked ? existingRemainingDays : 1,
+                  max: 365,
+                },
+              ]}
+              onChange={(_, val) => {
+                setDurationDays(val);
+                if (isLocked && val > existingRemainingDays) {
+                  setDurationExplicitlyExtended(true);
+                }
+              }}
+            />
 
-          <Text style={[styles.microSub, { color: colors.textMuted, marginTop: 14, marginBottom: 8 }]}>
-            ACTIVE DAYS OF WEEK
-          </Text>
-          <View style={styles.weekdaysRow}>
-            {WEEKDAYS.map((w) => {
-              const on = activeDays.includes(w.id);
-              return (
-                <TouchableOpacity
-                  key={w.id}
-                  onPress={() => handleToggleDay(w.id)}
-                  style={[
-                    styles.dayCircle,
-                    {
-                      backgroundColor: on ? colors.primary : colors.surfaceAlt,
-                    },
-                  ]}
-                >
-                  <Text
+            <Text style={[styles.microSub, { color: colors.textMuted, marginTop: 14, marginBottom: 8 }]}>
+              ACTIVE DAYS OF WEEK
+            </Text>
+            <View style={styles.weekdaysRow}>
+              {WEEKDAYS.map((w) => {
+                const on = activeDays.includes(w.id);
+                return (
+                  <TouchableOpacity
+                    key={w.id}
+                    onPress={() => handleToggleDay(w.id)}
                     style={[
-                      styles.dayText,
-                      { color: on ? colors.onPrimary : colors.textSecondary },
+                      styles.dayCircle,
+                      {
+                        backgroundColor: on ? colors.primary : colors.surfaceAlt,
+                      },
                     ]}
                   >
-                    {w.short}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </View>
-        </Card>
+                    <Text
+                      style={[
+                        styles.dayText,
+                        { color: on ? colors.onPrimary : colors.textSecondary },
+                      ]}
+                    >
+                      {w.short}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </Card>
+        )}
 
         {/* Collapsible Section: Website & Online Social Domain Shield */}
         <TouchableOpacity
@@ -887,15 +943,11 @@ export default function PlanScreen() {
                   Blocks unlisted social apps, lite clients, and 3,800+ synced social sites while keeping Google, Wikipedia, and study sites working.
                 </Text>
               </View>
-              <Switch
+              <ToggleSwitch
                 value={blockAllSocial}
                 disabled={isLocked && Boolean(existingPlan?.blockAllSocial)}
-                onValueChange={(v) => {
-                  Haptics.selectionAsync().catch(() => {});
-                  setBlockAllSocial(v);
-                }}
-                trackColor={{ false: colors.borderStrong, true: colors.primary }}
-                thumbColor="#FFFFFF"
+                onValueChange={setBlockAllSocial}
+                accessibilityLabel="Also block all other social media"
               />
             </View>
 
@@ -908,12 +960,11 @@ export default function PlanScreen() {
                   Filters blocked social websites locally across every browser while study sites stay fast.
                 </Text>
               </View>
-              <Switch
+              <ToggleSwitch
                 value={networkDnsShield}
                 disabled={isLocked && Boolean(existingPlan?.networkDnsShieldEnabled)}
                 onValueChange={handleToggleDnsShield}
-                trackColor={{ false: colors.borderStrong, true: colors.primary }}
-                thumbColor="#FFFFFF"
+                accessibilityLabel="On-Device Website Shield"
               />
             </View>
 
@@ -1007,12 +1058,11 @@ export default function PlanScreen() {
                   Locks blocked apps automatically during sleep hours.
                 </Text>
               </View>
-              <Switch
+              <ToggleSwitch
                 value={routines.bedtimeEnabled}
                 disabled={bedtimeHoursLocked}
                 onValueChange={(v) => handleUpdateRoutine({ bedtimeEnabled: v })}
-                trackColor={{ false: colors.borderStrong, true: colors.primary }}
-                thumbColor="#FFFFFF"
+                accessibilityLabel="Bedtime Wind-Down Lock"
               />
             </View>
 
@@ -1084,12 +1134,11 @@ export default function PlanScreen() {
                   Keeps distractions locked until you finish a wake-up alarm mission or first focus session.
                 </Text>
               </View>
-              <Switch
+              <ToggleSwitch
                 value={routines.morningLockEnabled}
                 disabled={isLocked && routines.morningLockEnabled}
                 onValueChange={(v) => handleUpdateRoutine({ morningLockEnabled: v })}
-                trackColor={{ false: colors.borderStrong, true: colors.primary }}
-                thumbColor="#FFFFFF"
+                accessibilityLabel="Morning Routine Lock"
               />
             </View>
           </Card>
@@ -1126,12 +1175,11 @@ export default function PlanScreen() {
                   Defers FocusBloom self-updates until your commitment ends.
                 </Text>
               </View>
-              <Switch
+              <ToggleSwitch
                 value={freezeUpdates}
                 disabled={isLocked && Boolean(existingPlan?.freezeUpdatesWhileLocked)}
                 onValueChange={setFreezeUpdates}
-                trackColor={{ false: colors.borderStrong, true: colors.primary }}
-                thumbColor="#FFFFFF"
+                accessibilityLabel="Freeze app updates while locked"
               />
             </View>
           </Card>

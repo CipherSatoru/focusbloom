@@ -43,6 +43,7 @@ import {
   getBotanicalRank,
 } from '@/utils/progression';
 import {
+  downloadAndInstallUpdate,
   openInstallUnknownAppsSettings,
   startFocusSessionSeconds,
   triggerAutoUpdateCheckAndInstall,
@@ -58,8 +59,10 @@ export default function HomeScreen() {
   const updateInfo = useStore((s) => s.updateInfo);
   const updateExpiry = useStore((s) => s.updateExpiry);
   const autoUpdateStatus = useStore((s) => s.autoUpdateStatus);
+  const updateDownload = useStore((s) => s.updateDownload);
   const hydrateFromNative = useStore((s) => s.hydrateFromNative);
   const loadInstalledApps = useStore((s) => s.loadInstalledApps);
+  const checkUpdates = useStore((s) => s.checkUpdates);
   const setGuideModalOpen = useStore((s) => s.setGuideModalOpen);
   const openSetupWizard = useStore((s) => s.openSetupWizard);
   const [manualRefreshing, setManualRefreshing] = useState(false);
@@ -109,20 +112,24 @@ export default function HomeScreen() {
   const activeRuleEntries = useMemo(() => {
     if (!plan) return [];
     const uninstalledSet = new Set(snapshot.uninstalledGuardedPackages || []);
-    return Object.entries(plan.rules).map(([pkg, limitSec]) => {
-      const usedSec = snapshot.usageSecondsToday[pkg] || 0;
-      const meta = installedByPkg[pkg];
-      const isUninstalled =
-        uninstalledSet.has(pkg) || (installedApps.length > 0 && !meta);
-      return {
-        packageName: pkg,
-        name: meta?.name || defaultSocialNames[pkg] || pkg.split('.').pop() || pkg,
-        icon: meta?.icon || null,
-        limitSec,
-        usedSec,
-        isUninstalled,
-      };
-    });
+    return Object.entries(plan.rules)
+      .filter(([pkg]) => {
+        const meta = installedByPkg[pkg];
+        const isUninstalled =
+          uninstalledSet.has(pkg) || (installedApps.length > 0 && !meta);
+        return !isUninstalled;
+      })
+      .map(([pkg, limitSec]) => {
+        const usedSec = snapshot.usageSecondsToday[pkg] || 0;
+        const meta = installedByPkg[pkg];
+        return {
+          packageName: pkg,
+          name: meta?.name || defaultSocialNames[pkg] || pkg.split('.').pop() || pkg,
+          icon: meta?.icon || null,
+          limitSec,
+          usedSec,
+        };
+      });
   }, [
     plan,
     snapshot.usageSecondsToday,
@@ -139,19 +146,47 @@ export default function HomeScreen() {
     return 'Good evening';
   }, []);
 
+  const isBgDownloading = Boolean(
+    updateDownload?.active ||
+      updateDownload?.stage === 'downloading' ||
+      updateDownload?.stage === 'verifying'
+  );
+
   const handleInstallReadyUpdate = async () => {
-    const res = await triggerAutoUpdateCheckAndInstall();
-    if (res.needsInstallPermission) {
+    if (isBgDownloading) {
+      router.push('/settings');
+      return;
+    }
+    if (autoUpdateStatus.hasReadyApk) {
+      const res = await triggerAutoUpdateCheckAndInstall();
+      if (res.needsInstallPermission) {
+        Alert.alert(
+          'Allow App Installs',
+          'Enable "Allow from this source" for FocusBloom, then tap Install again.',
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Open Settings', onPress: () => openInstallUnknownAppsSettings() },
+          ]
+        );
+        return;
+      }
+      if (res.prompted) return;
+    }
+    if (!updateInfo?.updateAvailable || !updateInfo?.checked) {
+      await checkUpdates(false);
+    }
+    const dlRes = await downloadAndInstallUpdate();
+    if (dlRes.needsInstallPermission) {
       Alert.alert(
         'Allow App Installs',
-        'Enable "Allow from this source" for FocusBloom, then tap Install again.',
+        dlRes.message,
         [
           { text: 'Cancel', style: 'cancel' },
           { text: 'Open Settings', onPress: () => openInstallUnknownAppsSettings() },
         ]
       );
-    } else if (!res.prompted) {
-      router.push('/settings');
+    } else if (!dlRes.success) {
+      Alert.alert('Update Notice', dlRes.message);
     }
   };
 
@@ -175,9 +210,17 @@ export default function HomeScreen() {
   const estimatedSavedMins = (snapshot.blockedAttemptsToday || 0) * 3;
   const showUnifiedUpdateBanner =
     !updateExpiry?.expired &&
-    Boolean(autoUpdateStatus.hasReadyApk || updateInfo?.updateAvailable || updateExpiry?.hasPendingUpdate);
-  const bannerIsRollback = Boolean(updateInfo?.isRollback || updateExpiry?.isRollback);
+    Boolean(
+      isBgDownloading ||
+        autoUpdateStatus.hasReadyApk ||
+        updateInfo?.updateAvailable ||
+        updateExpiry?.hasPendingUpdate
+    );
+  const bannerIsRollback = Boolean(
+    updateDownload?.isRollback || updateInfo?.isRollback || updateExpiry?.isRollback
+  );
   const bannerTargetVersion =
+    (isBgDownloading ? updateDownload?.versionName : '') ||
     (autoUpdateStatus.hasReadyApk ? autoUpdateStatus.readyVersionName : '') ||
     updateInfo?.latestVersion ||
     updateExpiry?.targetVersion ||
@@ -267,7 +310,7 @@ export default function HomeScreen() {
           </Text>
         </View>
 
-        {/* Single Unified Update / Rollback / 14-Day Grace Banner */}
+        {/* Single Unified Update / Rollback / Background Download Banner */}
         {showUnifiedUpdateBanner && (
           <TouchableOpacity
             onPress={handleInstallReadyUpdate}
@@ -277,23 +320,34 @@ export default function HomeScreen() {
             <DownloadIcon size={18} color={colors.primaryText} />
             <View style={{ flex: 1 }}>
               <Text style={[styles.bannerTitle, { color: colors.primaryText }]}>
-                {autoUpdateStatus.hasReadyApk
-                  ? bannerIsRollback
-                    ? `Stable Rollback v${bannerTargetVersion} ready`
-                    : `FocusBloom v${bannerTargetVersion} downloaded`
-                  : bannerIsRollback
-                    ? `Stable Rollback v${bannerTargetVersion} available`
-                    : `FocusBloom v${bannerTargetVersion} available`}
+                {isBgDownloading
+                  ? updateDownload?.stage === 'verifying'
+                    ? `Verifying FocusBloom v${bannerTargetVersion}…`
+                    : `Downloading FocusBloom v${bannerTargetVersion} · ${Math.round(updateDownload?.progress || 0)}%`
+                  : autoUpdateStatus.hasReadyApk
+                    ? bannerIsRollback
+                      ? `Stable Rollback v${bannerTargetVersion} ready`
+                      : `FocusBloom v${bannerTargetVersion} downloaded`
+                    : bannerIsRollback
+                      ? `Stable Rollback v${bannerTargetVersion} available`
+                      : `FocusBloom v${bannerTargetVersion} available`}
               </Text>
               <Text style={[styles.bannerSub, { color: colors.textSecondary }]}>
-                {autoUpdateStatus.hasReadyApk
-                  ? updateExpiry?.hasPendingUpdate
-                    ? `Verified & ready — tap to install (${updateExpiry.daysRemaining}d grace left).`
-                    : 'Verified and ready — tap to install now.'
-                  : updateExpiry?.hasPendingUpdate
-                    ? `Tap to install within ${updateExpiry.daysRemaining}d before this version expires.`
-                    : 'Tap to download and install automatically.'}
+                {isBgDownloading
+                  ? 'Continues in the background if you switch tabs or leave the app.'
+                  : autoUpdateStatus.hasReadyApk
+                    ? updateExpiry?.hasPendingUpdate
+                      ? `Verified & ready — tap to install (${updateExpiry.daysRemaining}d grace left).`
+                      : 'Verified and ready — tap to install now.'
+                    : updateExpiry?.hasPendingUpdate
+                      ? `Tap to download in background (${updateExpiry.daysRemaining}d grace left).`
+                      : 'Tap to download and install automatically.'}
               </Text>
+              {isBgDownloading && (
+                <View style={{ marginTop: 6 }}>
+                  <ProgressBar progress={(updateDownload?.progress || 0) / 100} height={5} />
+                </View>
+              )}
             </View>
             <ChevronRightIcon size={16} color={colors.primaryText} />
           </TouchableOpacity>
@@ -603,15 +657,9 @@ export default function HomeScreen() {
                       />
                     </View>
                     <Text style={[styles.microSub, { color: colors.textMuted }]}>
-                      {item.isUninstalled
-                        ? isBlocked
-                          ? 'Uninstalled · Still blocked if reinstalled'
-                          : item.usedSec > 0
-                            ? `Uninstalled · ${formatDurationShort(item.usedSec)} used remembered if reinstalled`
-                            : 'Uninstalled · Limit & usage remembered if reinstalled'
-                        : isBlocked
-                          ? 'Strictly blocked today'
-                          : `${formatDurationShort(item.usedSec)} used of ${formatMinutesLabel(Math.round(item.limitSec / 60))}`}
+                      {isBlocked
+                        ? 'Strictly blocked today'
+                        : `${formatDurationShort(item.usedSec)} used of ${formatMinutesLabel(Math.round(item.limitSec / 60))}`}
                     </Text>
                   </View>
                 </View>

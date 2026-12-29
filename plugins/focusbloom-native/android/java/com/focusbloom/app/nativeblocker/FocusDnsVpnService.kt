@@ -35,7 +35,8 @@ class FocusDnsVpnService : VpnService() {
     companion object {
         const val ACTION_START = "com.focusbloom.app.DNS_VPN_START"
         const val ACTION_STOP = "com.focusbloom.app.DNS_VPN_STOP"
-        private const val VPN_CHANNEL_ID = "focusbloom_dns_vpn_channel"
+        private const val LEGACY_VPN_CHANNEL_ID = "focusbloom_dns_vpn_channel"
+        private const val VPN_CHANNEL_ID = ProtectionWatchdogService.CHANNEL_ID
         private const val VPN_NOTIFICATION_ID = 4110
         private const val LOCAL_TUN_IPV4 = "10.111.222.1"
         private const val VIRTUAL_DNS_IPV4 = "10.111.222.2"
@@ -118,24 +119,32 @@ class FocusDnsVpnService : VpnService() {
     private fun startVpnForeground() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
+            try {
+                nm.deleteNotificationChannel(LEGACY_VPN_CHANNEL_ID)
+            } catch (_: Exception) {
+            }
             nm.createNotificationChannel(
                 NotificationChannel(
                     VPN_CHANNEL_ID,
-                    "Network Domain Shield",
-                    NotificationManager.IMPORTANCE_LOW
+                    "Background Protection (Silent)",
+                    NotificationManager.IMPORTANCE_MIN
                 ).apply {
-                    description = "Runs locally on your device to block social media websites."
+                    description = "Minimized silent indicator required by Android while FocusBloom guards your plan."
                     setShowBadge(false)
+                    setSound(null, null)
+                    enableVibration(false)
                 }
             )
         }
         val notification = NotificationCompat.Builder(this, VPN_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_focus_shield)
-            .setContentTitle("FocusBloom Network Shield")
-            .setContentText("Blocking social websites locally on your device")
+            .setContentTitle("FocusBloom Website Shield")
+            .setContentText("Filtering blocked social domains locally")
             .setOngoing(true)
             .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOnlyAlertOnce(true)
+            .setLocalOnly(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
             .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {

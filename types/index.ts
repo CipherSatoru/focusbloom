@@ -202,10 +202,15 @@ export interface AutoUpdateStatus {
 }
 
 export interface UpdateDownloadProgress {
+  active?: boolean;
   progress: number;
   downloadedBytes: number;
   totalBytes: number;
-  stage: 'downloading' | 'verifying' | 'installing' | string;
+  stage: 'idle' | 'downloading' | 'verifying' | 'installing' | 'ready' | 'error' | string;
+  versionName?: string;
+  versionCode?: number;
+  isRollback?: boolean;
+  errorMessage?: string;
 }
 
 export interface DailyQuestItem {

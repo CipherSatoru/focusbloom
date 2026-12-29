@@ -52,14 +52,15 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         private const val REPO_OWNER = "CipherSatoru"
         private const val REPO_NAME = "focusbloom"
         private const val LATEST_RELEASE_API = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
-        private const val EXPECTED_DOWNLOAD_PREFIX = "https://github.com/$REPO_OWNER/$REPO_NAME/releases/download/"
-        private const val AUTO_UPDATE_CHANNEL_ID = "focusbloom_updates_channel"
+        internal const val EXPECTED_DOWNLOAD_PREFIX = "https://github.com/$REPO_OWNER/$REPO_NAME/releases/download/"
+        internal const val AUTO_UPDATE_CHANNEL_ID = "focusbloom_updates_quiet_v2"
+        private const val LEGACY_UPDATE_CHANNEL_ID = "focusbloom_updates_channel"
         private const val AUTO_UPDATE_NOTIF_ID = 4208
         private const val AUTO_UPDATE_PREFS = "focusbloom_auto_update_v1"
         private const val AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
         private const val MAX_VERSION_GRACE_MS = 14L * 24L * 60L * 60L * 1000L // 2 weeks max on old version
 
-        private val ALLOWED_REDIRECT_HOSTS = setOf(
+        internal val ALLOWED_REDIRECT_HOSTS = setOf(
             "github.com",
             "objects.githubusercontent.com",
             "release-assets.githubusercontent.com"
@@ -203,7 +204,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         fun checkAndPrepareAutoUpdateAsync(context: Context, force: Boolean = false) {
             val appCtx = context.applicationContext
             if (!BlockerEngine.isUserUnlocked(appCtx)) return
-            if (autoUpdateInFlight) return
+            if (autoUpdateInFlight || UpdateDownloadService.isDownloading()) return
 
             val prefs = appCtx.getSharedPreferences(AUTO_UPDATE_PREFS, Context.MODE_PRIVATE)
             val now = BlockerEngine.getTrustedTimeTuple(appCtx).first
@@ -214,9 +215,9 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
             bgUpdateExecutor.execute {
                 try {
                     prefs.edit().putLong("last_auto_check_ms", BlockerEngine.getTrustedTimeTuple(appCtx).first).apply()
-                    val installed = getInstalledPackageInfoFor(appCtx)
-                    val currentCode = getLongVersionCodeFor(installed)
-                    val currentVer = installed.versionName ?: "2.3.0"
+                    val installed = getInstalledPackageInfoStatic(appCtx)
+                    val currentCode = getLongVersionCodeStatic(installed)
+                    val currentVer = installed.versionName ?: "2.3.1"
                     val releaseJson = fetchJsonOverHttpsStatic(LATEST_RELEASE_API) ?: return@execute
                     val tagName = releaseJson.optString("tag_name", "").trim()
                     val latestVer = tagName.removePrefix("v").removePrefix("V")
@@ -306,13 +307,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                         tempFile.renameTo(stagedFile)
                     }
 
-                    prefs.edit()
-                        .putString("ready_apk_path", stagedFile.absolutePath)
-                        .putLong("ready_version_code", manifestCode)
-                        .putString("ready_version_name", latestVer)
-                        .putString("ready_expected_sha256", expectedSha ?: "")
-                        .putBoolean("ready_is_rollback", isRollback)
-                        .apply()
+                    saveReadyApkMetadataStatic(appCtx, stagedFile, manifestCode, latestVer, expectedSha, isRollback)
 
                     // Re-check freeze & checksum policy right before silent commit in case user locked plan mid-download
                     val freshPlan = BlockerEngine.getPlan(appCtx)
@@ -324,12 +319,13 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                     // In Device Owner mode, Android allows silent zero-tap commit!
                     if (FocusBloomDeviceAdmin.isDeviceOwner(appCtx)) {
                         BlockerEngine.grantSelfUpdateWindow(appCtx, 90_000L)
-                        commitPackageInstallerSilent(appCtx, stagedFile)
+                        commitPackageInstallerSilentStatic(appCtx, stagedFile)
+                        cancelUpdateReadyNotificationStatic(appCtx)
                         return@execute
                     }
 
-                    // Standard Android: post a crisp one-tap notification to launch the OS installer
-                    postUpdateReadyNotification(appCtx, latestVer)
+                    // Standard Android: post a quiet one-tap notification to launch the OS installer
+                    postUpdateReadyNotificationStatic(appCtx, latestVer, isRollback)
                 } catch (_: Exception) {
                 } finally {
                     autoUpdateInFlight = false
@@ -337,7 +333,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
             }
         }
 
-        private fun getInstalledPackageInfoFor(ctx: Context): PackageInfo {
+        internal fun getInstalledPackageInfoStatic(ctx: Context): PackageInfo {
             val pm = ctx.packageManager
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 PackageManager.GET_SIGNING_CERTIFICATES
@@ -353,7 +349,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
             }
         }
 
-        private fun getLongVersionCodeFor(info: PackageInfo): Long {
+        internal fun getLongVersionCodeStatic(info: PackageInfo): Long {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode
             else @Suppress("DEPRECATION") info.versionCode.toLong()
         }
@@ -438,14 +434,16 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
             return false
         }
 
-        private fun verifyApkStatic(
+        internal fun verifyApkArchiveStatic(
             ctx: Context,
             apkFile: File,
             installed: PackageInfo,
             expectedSha: String?,
             allowRollback: Boolean = false
-        ): Boolean {
-            if (!apkFile.exists() || apkFile.length() < 100_000L) return false
+        ): Triple<Boolean, String, Long> {
+            if (!apkFile.exists() || apkFile.length() < 100_000L) {
+                return Triple(false, "The downloaded update file is incomplete.", -1L)
+            }
             if (expectedSha != null) {
                 val md = MessageDigest.getInstance("SHA-256")
                 FileInputStream(apkFile).use { input ->
@@ -457,7 +455,9 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                     }
                 }
                 val actual = md.digest().joinToString("") { "%02x".format(Locale.US, it) }
-                if (!actual.equals(expectedSha, ignoreCase = true)) return false
+                if (!actual.equals(expectedSha, ignoreCase = true)) {
+                    return Triple(false, "Update verification failed: checksum did not match.", -1L)
+                }
             }
             val pm = ctx.packageManager
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -471,14 +471,21 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
             } else {
                 @Suppress("DEPRECATION")
                 pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
-            } ?: return false
-            if (archive.packageName != ctx.packageName) return false
-            val archiveCode = getLongVersionCodeFor(archive)
-            val installedCode = getLongVersionCodeFor(installed)
+            } ?: return Triple(false, "The downloaded update file could not be read.", -1L)
+
+            if (archive.packageName != ctx.packageName) {
+                return Triple(false, "Update rejected: package identifier does not match FocusBloom.", -1L)
+            }
+            val archiveCode = getLongVersionCodeStatic(archive)
+            val installedCode = getLongVersionCodeStatic(installed)
             if (allowRollback) {
-                if (archiveCode == installedCode) return false
+                if (archiveCode == installedCode) {
+                    return Triple(false, "You already have this exact build installed.", archiveCode)
+                }
             } else {
-                if (archiveCode <= installedCode) return false
+                if (archiveCode <= installedCode) {
+                    return Triple(false, "Update rejected: downgrades and duplicate versions are blocked.", archiveCode)
+                }
             }
 
             fun certsOf(info: PackageInfo): Set<String> {
@@ -496,10 +503,40 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
             }
             val curCerts = certsOf(installed)
             val newCerts = certsOf(archive)
-            return curCerts.isNotEmpty() && curCerts == newCerts
+            if (curCerts.isEmpty() || newCerts.isEmpty() || curCerts != newCerts) {
+                return Triple(false, "Update rejected: signing certificate does not match FocusBloom.", archiveCode)
+            }
+            return Triple(true, "Verified", archiveCode)
         }
 
-        private fun commitPackageInstallerSilent(ctx: Context, apkFile: File) {
+        private fun verifyApkStatic(
+            ctx: Context,
+            apkFile: File,
+            installed: PackageInfo,
+            expectedSha: String?,
+            allowRollback: Boolean = false
+        ): Boolean = verifyApkArchiveStatic(ctx, apkFile, installed, expectedSha, allowRollback).first
+
+        internal fun saveReadyApkMetadataStatic(
+            ctx: Context,
+            stagedFile: File,
+            versionCode: Long,
+            versionName: String,
+            expectedSha: String?,
+            isRollback: Boolean
+        ) {
+            ctx.applicationContext
+                .getSharedPreferences(AUTO_UPDATE_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString("ready_apk_path", stagedFile.absolutePath)
+                .putLong("ready_version_code", versionCode)
+                .putString("ready_version_name", versionName)
+                .putString("ready_expected_sha256", expectedSha ?: "")
+                .putBoolean("ready_is_rollback", isRollback)
+                .apply()
+        }
+
+        internal fun commitPackageInstallerSilentStatic(ctx: Context, apkFile: File) {
             try {
                 val installer = ctx.packageManager.packageInstaller
                 val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
@@ -531,20 +568,50 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
             }
         }
 
-        private fun postUpdateReadyNotification(ctx: Context, versionName: String) {
-            try {
-                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager ?: return
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        internal fun launchStandardApkInstallerStatic(ctx: Context, apkFile: File): Boolean {
+            return try {
+                BlockerEngine.grantSelfUpdateWindow(ctx, 90_000L)
+                val uri = FileProvider.getUriForFile(
+                    ctx,
+                    "${ctx.packageName}.fileprovider",
+                    apkFile
+                )
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                ctx.startActivity(installIntent)
+                true
+            } catch (_: Exception) {
+                BlockerEngine.revokeSelfUpdateWindow(ctx)
+                false
+            }
+        }
+
+        internal fun ensureUpdateChannelQuiet(ctx: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager ?: return
+                    nm.deleteNotificationChannel(LEGACY_UPDATE_CHANNEL_ID)
                     nm.createNotificationChannel(
                         android.app.NotificationChannel(
                             AUTO_UPDATE_CHANNEL_ID,
                             "App Updates",
-                            android.app.NotificationManager.IMPORTANCE_DEFAULT
+                            android.app.NotificationManager.IMPORTANCE_LOW
                         ).apply {
-                            description = "Notifies when a verified FocusBloom update is downloaded and ready to install."
+                            description = "Quiet progress while downloading and notice when a verified update is ready."
+                            setShowBadge(false)
                         }
                     )
+                } catch (_: Exception) {
                 }
+            }
+        }
+
+        internal fun postUpdateReadyNotificationStatic(ctx: Context, versionName: String, isRollback: Boolean = false) {
+            try {
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager ?: return
+                ensureUpdateChannelQuiet(ctx)
                 val launch = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)?.apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 } ?: return
@@ -554,14 +621,26 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                     launch,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
+                val title = if (isRollback) "Stable FocusBloom v$versionName ready" else "FocusBloom v$versionName ready"
                 val notif = androidx.core.app.NotificationCompat.Builder(ctx, AUTO_UPDATE_CHANNEL_ID)
                     .setSmallIcon(com.focusbloom.app.R.drawable.ic_focus_shield)
-                    .setContentTitle("FocusBloom v$versionName ready")
-                    .setContentText("Verified update downloaded automatically. Tap to install.")
+                    .setContentTitle(title)
+                    .setContentText("Verified update downloaded. Tap to install.")
+                    .setSilent(true)
+                    .setOnlyAlertOnce(true)
+                    .setPriority(androidx.core.app.NotificationCompat.PRIORITY_LOW)
                     .setAutoCancel(true)
                     .setContentIntent(pi)
                     .build()
                 nm.notify(AUTO_UPDATE_NOTIF_ID, notif)
+            } catch (_: Exception) {
+            }
+        }
+
+        internal fun cancelUpdateReadyNotificationStatic(ctx: Context) {
+            try {
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+                nm?.cancel(AUTO_UPDATE_NOTIF_ID)
             } catch (_: Exception) {
             }
         }
@@ -584,9 +663,21 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
     @Volatile
     private var pendingCandidate: VerifiedReleaseCandidate? = null
 
+    private val serviceProgressBridge: (UpdateDownloadService.DownloadSnapshot) -> Unit = { snap ->
+        emitDownloadSnapshot(snap)
+    }
+
+    init {
+        UpdateDownloadService.progressListener = serviceProgressBridge
+    }
+
     override fun getName(): String = "AppUpdater"
 
     override fun invalidate() {
+        // ONLY detach UI progress bridge and stop short metadata checks — NEVER stop UpdateDownloadService!
+        if (UpdateDownloadService.progressListener === serviceProgressBridge) {
+            UpdateDownloadService.progressListener = null
+        }
         try {
             executor.shutdownNow()
         } catch (_: Exception) {
@@ -599,7 +690,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         try {
             val installed = getInstalledPackageInfo()
             val installedCode = getLongVersionCodeCompat(installed)
-            val currentVersionName = installed.versionName ?: "2.3.0"
+            val currentVersionName = installed.versionName ?: "2.3.1"
             val expiry = computeExpiryStateStatic(reactContext, installedCode)
             val canInstall = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 reactContext.packageManager.canRequestPackageInstalls()
@@ -718,6 +809,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
                         reactContext.startActivity(installIntent)
+                        cancelUpdateReadyNotificationStatic(reactContext)
                         val res = Arguments.createMap().apply {
                             putBoolean("prompted", true)
                             putBoolean("needsInstallPermission", false)
@@ -762,7 +854,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         try {
             val info = getInstalledPackageInfo()
             val map = Arguments.createMap().apply {
-                putString("versionName", info.versionName ?: "2.3.0")
+                putString("versionName", info.versionName ?: "2.3.1")
                 putDouble("versionCode", getLongVersionCodeCompat(info).toDouble())
             }
             promise.resolve(map)
@@ -822,7 +914,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         executor.execute {
             try {
                 val installed = getInstalledPackageInfo()
-                val currentVersionName = installed.versionName ?: "2.3.0"
+                val currentVersionName = installed.versionName ?: "2.3.1"
                 val currentVersionCode = getLongVersionCodeCompat(installed)
 
                 val plan = BlockerEngine.getPlan(reactContext)
@@ -986,7 +1078,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                 } catch (_: Exception) {
                     null
                 }
-                val fallbackVer = installedFallback?.versionName ?: "2.3.0"
+                val fallbackVer = installedFallback?.versionName ?: "2.3.1"
                 val fallbackCode = installedFallback?.let { getLongVersionCodeCompat(it) } ?: -1L
                 val cachedExpiry = if (fallbackCode > 0L) computeExpiryStateStatic(reactContext, fallbackCode) else null
                 val res = Arguments.createMap().apply {
@@ -1011,9 +1103,48 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
+    fun getActiveDownloadStatus(promise: Promise) {
+        try {
+            val snap = UpdateDownloadService.currentSnapshot
+            val map = Arguments.createMap().apply {
+                putBoolean("active", snap.active)
+                putString("stage", snap.stage)
+                putInt("progress", snap.progress)
+                putDouble("downloadedBytes", snap.downloadedBytes.toDouble())
+                putDouble("totalBytes", snap.totalBytes.toDouble())
+                putString("versionName", snap.versionName)
+                putDouble("versionCode", snap.versionCode.toDouble())
+                putBoolean("isRollback", snap.isRollback)
+                putString("errorMessage", snap.errorMessage)
+            }
+            promise.resolve(map)
+        } catch (_: Exception) {
+            promise.resolve(null)
+        }
+    }
+
+    @ReactMethod
     fun downloadAndInstallUpdate(promise: Promise) {
         executor.execute {
             try {
+                // If a background foreground download is ALREADY running, re-attach instead of restarting!
+                if (UpdateDownloadService.isDownloading()) {
+                    val live = UpdateDownloadService.currentSnapshot
+                    emitDownloadSnapshot(live)
+                    val res = Arguments.createMap().apply {
+                        putBoolean("success", true)
+                        putBoolean("startedInBackground", true)
+                        putBoolean("needsInstallPermission", false)
+                        putBoolean("requiresManualRollback", false)
+                        putString(
+                            "message",
+                            "Download already in progress (${live.progress}%). Safe to switch tabs or close the app."
+                        )
+                    }
+                    promise.resolve(res)
+                    return@execute
+                }
+
                 val candidate = pendingCandidate
                 if (candidate == null) {
                     resolveError(promise, "No verified update is ready. Tap Check for Updates first.")
@@ -1044,6 +1175,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                 ) {
                     val res = Arguments.createMap().apply {
                         putBoolean("success", false)
+                        putBoolean("startedInBackground", false)
                         putBoolean("needsInstallPermission", true)
                         putBoolean("requiresManualRollback", false)
                         putString("message", "Allow FocusBloom to install updates first, then tap Download & Install again.")
@@ -1052,88 +1184,71 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                     return@execute
                 }
 
-                val updatesDir = File(reactContext.cacheDir, "updates").apply { mkdirs() }
-                val apkFile = File(updatesDir, "focusbloom-update.apk")
-                if (apkFile.exists()) apkFile.delete()
-
-                emitProgress(0, 0L, candidate.apkSizeBytes, "downloading")
-                val downloadedOk = downloadWithStrictHostChecks(candidate.apkDownloadUrl, apkFile, candidate.apkSizeBytes)
-                if (!downloadedOk || !apkFile.exists()) {
-                    apkFile.delete()
-                    resolveError(promise, "Download interrupted. Please check your connection and try again.")
-                    return@execute
-                }
-
-                emitProgress(100, apkFile.length(), apkFile.length(), "verifying")
-
-                // 1. Verify SHA-256 checksum if expected
-                if (candidate.expectedSha256 != null) {
-                    val actualSha = computeFileSha256(apkFile)
-                    if (!actualSha.equals(candidate.expectedSha256, ignoreCase = true)) {
-                        apkFile.delete()
-                        resolveError(promise, "Update verification failed. The downloaded file did not match the trusted checksum.")
-                        return@execute
-                    }
-                }
-
-                // 2. Native APK archive verification: packageName, version policy, matching signing cert!
-                val verifyResult = verifyDownloadedApk(apkFile, allowRollback = candidate.isRollback)
-                if (!verifyResult.first) {
-                    apkFile.delete()
-                    resolveError(promise, verifyResult.second)
-                    return@execute
-                }
-
-                // Android public PackageInstaller forbids lower-versionCode in-place downgrades (even for Device Owner).
-                // Rollbacks published via the Rollback Release workflow automatically bump versionCode so they install seamlessly in-place!
-                val archiveCode = verifyResult.third
-                if (archiveCode > 0L && archiveCode < installedCode) {
-                    apkFile.delete()
+                if (candidate.requiresManualDowngrade) {
                     val res = Arguments.createMap().apply {
                         putBoolean("success", false)
+                        putBoolean("startedInBackground", false)
                         putBoolean("needsInstallPermission", false)
                         putBoolean("requiresManualRollback", true)
                         putString(
                             "message",
-                            "v${candidate.versionName} has a lower Android build code ($archiveCode < $installedCode). Android blocks direct downgrade installs unless the rollback is published with the Rollback Release workflow (which auto-bumps versionCode for 1-tap seamless rollback)."
+                            "v${candidate.versionName} has a lower Android build code than your installed app. Publish via the Rollback Release workflow for 1-tap rollback."
                         )
                     }
                     promise.resolve(res)
                     return@execute
                 }
 
-                emitProgress(100, apkFile.length(), apkFile.length(), "installing")
-
-                // 3. ONLY NOW open narrow 90-second self-update window and launch installer
-                BlockerEngine.grantSelfUpdateWindow(reactContext, 90_000L)
-
-                if (isDeviceOwner) {
-                    installViaPackageInstallerSession(apkFile)
-                } else {
-                    val uri = FileProvider.getUriForFile(
-                        reactContext,
-                        "${reactContext.packageName}.fileprovider",
-                        apkFile
-                    )
-                    val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(uri, "application/vnd.android.package-archive")
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    reactContext.startActivity(installIntent)
+                // Launch persistent foreground UpdateDownloadService so closing the app or switching tabs NEVER cancels download!
+                val started = UpdateDownloadService.startDownload(
+                    context = reactContext,
+                    url = candidate.apkDownloadUrl,
+                    versionName = candidate.versionName,
+                    versionCode = candidate.versionCode ?: -1L,
+                    expectedSize = candidate.apkSizeBytes,
+                    expectedSha256 = candidate.expectedSha256,
+                    isRollback = candidate.isRollback,
+                    isMandatory = candidate.mandatoryExpired || expiry.expired,
+                    autoLaunchIfForeground = true
+                )
+                if (!started) {
+                    resolveError(promise, "Could not start background update download. Please try again.")
+                    return@execute
                 }
 
                 val res = Arguments.createMap().apply {
                     putBoolean("success", true)
+                    putBoolean("startedInBackground", true)
                     putBoolean("needsInstallPermission", false)
                     putBoolean("requiresManualRollback", false)
-                    putString("message", "Verified update ready. Confirm installation to finish.")
+                    putString("message", "Downloading in background — safe to switch tabs or leave FocusBloom.")
                 }
                 promise.resolve(res)
             } catch (e: Exception) {
                 BlockerEngine.revokeSelfUpdateWindow(reactContext)
                 resolveError(promise, "Could not start the update right now. Please try again.")
             }
+        }
+    }
+
+    private fun emitDownloadSnapshot(snap: UpdateDownloadService.DownloadSnapshot) {
+        try {
+            if (!reactContext.hasActiveReactInstance()) return
+            val map = Arguments.createMap().apply {
+                putBoolean("active", snap.active)
+                putInt("progress", snap.progress)
+                putDouble("downloadedBytes", snap.downloadedBytes.toDouble())
+                putDouble("totalBytes", snap.totalBytes.toDouble())
+                putString("stage", snap.stage)
+                putString("versionName", snap.versionName)
+                putDouble("versionCode", snap.versionCode.toDouble())
+                putBoolean("isRollback", snap.isRollback)
+                putString("errorMessage", snap.errorMessage)
+            }
+            reactContext
+                .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                .emit("UpdateDownloadProgress", map)
+        } catch (_: Exception) {
         }
     }
 

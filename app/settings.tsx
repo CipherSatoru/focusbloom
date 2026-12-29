@@ -6,7 +6,6 @@ import {
   StyleSheet,
   TouchableOpacity,
   Alert,
-  Switch,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
@@ -16,6 +15,7 @@ import { Header } from '@/components/Header';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { ProgressBar } from '@/components/ui/ProgressBar';
+import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import {
   ShieldIcon,
   CheckIcon,
@@ -25,7 +25,6 @@ import {
   LockIcon,
 } from '@/components/icons/Icons';
 import { hasAllCoreProtections, useStore } from '@/store';
-import type { UpdateDownloadProgress } from '@/types';
 import {
   clearDeviceOwner,
   deactivateDeviceAdmin,
@@ -46,7 +45,6 @@ import {
   requestPostNotificationsPermission,
   setAutoUpdateEnabled,
   setOnlineSocialSyncEnabled,
-  subscribeUpdateDownloadProgress,
   syncOnlineSocialDomains,
   triggerAutoUpdateCheckAndInstall,
 } from '@/native/FocusNative';
@@ -64,27 +62,31 @@ export default function SettingsScreen() {
   const updateInfo = useStore((s) => s.updateInfo);
   const updateExpiry = useStore((s) => s.updateExpiry);
   const autoUpdateStatus = useStore((s) => s.autoUpdateStatus);
+  const updateDownload = useStore((s) => s.updateDownload);
+  const setUpdateDownload = useStore((s) => s.setUpdateDownload);
   const refreshPermissions = useStore((s) => s.refreshPermissions);
   const checkUpdates = useStore((s) => s.checkUpdates);
   const hydrateFromNative = useStore((s) => s.hydrateFromNative);
   const setGuideModalOpen = useStore((s) => s.setGuideModalOpen);
   const openSetupWizard = useStore((s) => s.openSetupWizard);
 
-  const [versionText, setVersionText] = useState('2.3.0');
+  const [versionText, setVersionText] = useState('2.3.1');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [installingUpdate, setInstallingUpdate] = useState(false);
-  const [downloadProgress, setDownloadProgress] = useState<UpdateDownloadProgress | null>(null);
+  const [launchingUpdate, setLaunchingUpdate] = useState(false);
   const [syncingDomains, setSyncingDomains] = useState(false);
   const [showExtraShields, setShowExtraShields] = useState(false);
   const [showComputerProof, setShowComputerProof] = useState(false);
 
   const shield = computeShieldLevel(permissions);
   const isLocked = Boolean(snapshot.plan?.isLocked && snapshot.plan.remainingCommitmentMs > 0);
+  const isDownloadingUpdate = Boolean(
+    updateDownload?.active ||
+      updateDownload?.stage === 'downloading' ||
+      updateDownload?.stage === 'verifying'
+  );
 
   useEffect(() => {
     getCurrentAppVersion().then((v) => setVersionText(v.versionName)).catch(() => {});
-    const unsub = subscribeUpdateDownloadProgress((p) => setDownloadProgress(p));
-    return unsub;
   }, []);
 
   const handleRequestDeviceAdmin = async () => {
@@ -114,14 +116,35 @@ export default function SettingsScreen() {
     Alert.alert(res.success ? 'Uninstall Guard Off' : 'Locked Plan', res.message);
   };
 
+  const handleToggleOnlineSync = async (enabled: boolean) => {
+    const prev = useStore.getState().snapshot.onlineDomainSyncEnabled;
+    useStore.setState((s) => ({
+      snapshot: { ...s.snapshot, onlineDomainSyncEnabled: enabled },
+    }));
+    const ok = await setOnlineSocialSyncEnabled(enabled);
+    if (!ok) {
+      useStore.setState((s) => ({
+        snapshot: { ...s.snapshot, onlineDomainSyncEnabled: prev },
+      }));
+    }
+  };
+
   const handleToggleAutoUpdate = async (enabled: boolean) => {
-    await setAutoUpdateEnabled(enabled);
-    await hydrateFromNative();
+    const prev = useStore.getState().autoUpdateStatus.autoUpdateEnabled;
+    useStore.setState((s) => ({
+      autoUpdateStatus: { ...s.autoUpdateStatus, autoUpdateEnabled: enabled },
+    }));
+    const ok = await setAutoUpdateEnabled(enabled);
+    if (!ok) {
+      useStore.setState((s) => ({
+        autoUpdateStatus: { ...s.autoUpdateStatus, autoUpdateEnabled: prev },
+      }));
+    }
   };
 
   const handleInstallReadyOrDownload = async () => {
-    setInstallingUpdate(true);
-    setDownloadProgress(null);
+    if (isDownloadingUpdate) return;
+    setLaunchingUpdate(true);
     try {
       if (autoUpdateStatus.hasReadyApk) {
         const autoRes = await triggerAutoUpdateCheckAndInstall();
@@ -139,6 +162,10 @@ export default function SettingsScreen() {
         if (autoRes.prompted) return;
       }
 
+      if (!updateInfo?.updateAvailable || !updateInfo?.checked) {
+        await checkUpdates(false);
+      }
+
       const res = await downloadAndInstallUpdate();
       if (res.needsInstallPermission) {
         Alert.alert(
@@ -150,10 +177,11 @@ export default function SettingsScreen() {
           ]
         );
       } else if (!res.success) {
+        setUpdateDownload(null);
         Alert.alert('Update Notice', res.message);
       }
     } finally {
-      setInstallingUpdate(false);
+      setLaunchingUpdate(false);
     }
   };
 
@@ -346,14 +374,10 @@ export default function SettingsScreen() {
                 </Text>
               </View>
             </View>
-            <Switch
+            <ToggleSwitch
               value={snapshot.onlineDomainSyncEnabled}
-              onValueChange={async (v) => {
-                await setOnlineSocialSyncEnabled(v);
-                await hydrateFromNative();
-              }}
-              trackColor={{ false: colors.borderStrong, true: colors.primary }}
-              thumbColor="#FFFFFF"
+              onValueChange={handleToggleOnlineSync}
+              accessibilityLabel="Auto-sync social media domains"
             />
           </View>
           <Button
@@ -379,29 +403,38 @@ export default function SettingsScreen() {
                 <Text style={[styles.caption, { color: colors.textSecondary }]}>
                   {updateExpiry?.hasPendingUpdate
                     ? updateExpiry.isRollback
-                      ? `Current: v${versionText} · Stable rollback v${updateExpiry.targetVersion} available (required within ${updateExpiry.daysRemaining}d).`
-                      : `Current: v${versionText} · v${updateExpiry.targetVersion} ready (required within ${updateExpiry.daysRemaining}d).`
+                      ? `Current: v${versionText} · Stable rollback v${updateExpiry.targetVersion} ${autoUpdateStatus.hasReadyApk ? 'ready to install' : 'available'} (required within ${updateExpiry.daysRemaining}d).`
+                      : `Current: v${versionText} · v${updateExpiry.targetVersion} ${autoUpdateStatus.hasReadyApk ? 'ready to install' : 'available'} (required within ${updateExpiry.daysRemaining}d).`
                     : `Current: v${versionText}. Tracks latest release (including rollbacks); old versions expire 14 days after a newer release.`}
                 </Text>
               </View>
             </View>
-            <Switch
+            <ToggleSwitch
               value={autoUpdateStatus.autoUpdateEnabled}
               onValueChange={handleToggleAutoUpdate}
-              trackColor={{ false: colors.borderStrong, true: colors.primary }}
-              thumbColor="#FFFFFF"
+              accessibilityLabel="Auto-download latest release"
             />
           </View>
 
-          {downloadProgress && installingUpdate && (
+          {(isDownloadingUpdate || updateDownload?.stage === 'error') && updateDownload && (
             <View style={{ marginBottom: 12 }}>
-              <ProgressBar progress={downloadProgress.progress / 100} height={7} />
-              <Text style={[styles.caption, { color: colors.textMuted, marginTop: 4 }]}>
-                {downloadProgress.stage === 'verifying'
-                  ? 'Verifying update security…'
-                  : downloadProgress.stage === 'installing'
-                    ? 'Opening Android installer…'
-                    : `Downloading verified update… ${Math.round(downloadProgress.progress)}%`}
+              {isDownloadingUpdate && (
+                <ProgressBar progress={updateDownload.progress / 100} height={7} />
+              )}
+              <Text
+                style={[
+                  styles.caption,
+                  {
+                    color: updateDownload.stage === 'error' ? colors.dangerText : colors.textMuted,
+                    marginTop: 4,
+                  },
+                ]}
+              >
+                {updateDownload.stage === 'error'
+                  ? updateDownload.errorMessage || 'Download interrupted. Tap Download to resume.'
+                  : updateDownload.stage === 'verifying'
+                    ? 'Verifying update security…'
+                    : `Downloading in background… ${Math.round(updateDownload.progress)}% (safe to switch tabs or leave the app)`}
               </Text>
             </View>
           )}
@@ -425,17 +458,19 @@ export default function SettingsScreen() {
               }}
               style={{ flex: 1 }}
             />
-            {(autoUpdateStatus.hasReadyApk || updateInfo?.updateAvailable) && (
+            {(isDownloadingUpdate || autoUpdateStatus.hasReadyApk || updateInfo?.updateAvailable) && (
               <Button
                 title={
-                  autoUpdateStatus.hasReadyApk
-                    ? `Install v${autoUpdateStatus.readyVersionName}`
-                    : updateInfo?.isRollback
-                      ? `Rollback to v${updateInfo.latestVersion}`
-                      : `Download v${updateInfo?.latestVersion}`
+                  isDownloadingUpdate
+                    ? `Downloading ${Math.round(updateDownload?.progress || 0)}%`
+                    : autoUpdateStatus.hasReadyApk
+                      ? `Install v${autoUpdateStatus.readyVersionName}`
+                      : updateInfo?.isRollback
+                        ? `Rollback to v${updateInfo.latestVersion}`
+                        : `Download v${updateInfo?.latestVersion}`
                 }
                 size="sm"
-                loading={installingUpdate}
+                loading={launchingUpdate || isDownloadingUpdate}
                 onPress={handleInstallReadyOrDownload}
                 style={{ flex: 1.3 }}
               />

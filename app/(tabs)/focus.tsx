@@ -5,7 +5,6 @@ import {
   ScrollView,
   StyleSheet,
   TouchableOpacity,
-  Switch,
   TextInput,
   Alert,
   Modal,
@@ -19,6 +18,7 @@ import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { ProgressBar } from '@/components/ui/ProgressBar';
 import { TimeDurationPicker } from '@/components/ui/TimeDurationPicker';
+import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import {
   ClockIcon,
   BellIcon,
@@ -152,13 +152,18 @@ export default function FocusScreen() {
   };
 
   const handleUpdatePing = async (enabled: boolean, intervalMins: number) => {
-    const res = await configureStudyPing(enabled, Math.max(5, Math.min(120, intervalMins)));
+    const clampedMins = Math.max(5, Math.min(120, intervalMins));
+    const prevPing = useStore.getState().studyPing;
+    useStore.setState((s) => ({
+      studyPing: { ...s.studyPing, enabled, intervalMinutes: clampedMins },
+    }));
+    const res = await configureStudyPing(enabled, clampedMins);
     if (!res.success) {
+      useStore.setState({ studyPing: prevPing });
       Alert.alert('Study Check-In Locked', res.message);
       return;
     }
-    Haptics.selectionAsync().catch(() => {});
-    await refreshAlarmsAndStudentState();
+    refreshAlarmsAndStudentState().catch(() => {});
   };
 
   const handleVerifyPing = async () => {
@@ -463,11 +468,10 @@ export default function FocusScreen() {
                       Cannot end early once started. Earns Focus XP when completed.
                     </Text>
                   </View>
-                  <Switch
+                  <ToggleSwitch
                     value={strictFocus}
                     onValueChange={setStrictFocus}
-                    trackColor={{ false: colors.borderStrong, true: colors.primary }}
-                    thumbColor="#FFFFFF"
+                    accessibilityLabel="Strict Mode (No Cancel)"
                   />
                 </View>
 
@@ -514,12 +518,11 @@ export default function FocusScreen() {
                       Prompts a 5-character code while studying. Ignore for 60s and an escalating alarm rings.
                     </Text>
                   </View>
-                  <Switch
+                  <ToggleSwitch
                     value={studyPing.enabled}
                     disabled={studyPingLocked}
                     onValueChange={(v) => handleUpdatePing(v, studyPing.intervalMinutes)}
-                    trackColor={{ false: colors.borderStrong, true: colors.primary }}
-                    thumbColor="#FFFFFF"
+                    accessibilityLabel="Enable periodic check-in ping"
                   />
                 </View>
 
@@ -611,14 +614,24 @@ export default function FocusScreen() {
                         {alarm.escalatingVolume ? 'Escalating vol' : 'Steady vol'} · Anti power-off
                       </Text>
                     </TouchableOpacity>
-                    <Switch
+                    <ToggleSwitch
                       value={alarm.enabled}
+                      accessibilityLabel={`Toggle alarm ${alarm.label}`}
                       onValueChange={async (v) => {
-                        await saveStudentAlarm({ ...alarm, enabled: v });
-                        await refreshAlarmsAndStudentState();
+                        const prevAlarms = useStore.getState().alarms;
+                        useStore.setState((s) => ({
+                          alarms: s.alarms.map((a) =>
+                            a.id === alarm.id ? { ...a, enabled: v } : a
+                          ),
+                        }));
+                        const res = await saveStudentAlarm({ ...alarm, enabled: v });
+                        if (!res.success) {
+                          useStore.setState({ alarms: prevAlarms });
+                          Alert.alert('Alarm Notice', res.message);
+                          return;
+                        }
+                        refreshAlarmsAndStudentState().catch(() => {});
                       }}
-                      trackColor={{ false: colors.borderStrong, true: colors.primary }}
-                      thumbColor="#FFFFFF"
                     />
                   </View>
 
@@ -1081,11 +1094,10 @@ export default function FocusScreen() {
                       Power-off menu blocking & automatic restart after phone reboot are always active while ringing.
                     </Text>
                   </View>
-                  <Switch
+                  <ToggleSwitch
                     value={alarmEscalate}
                     onValueChange={setAlarmEscalate}
-                    trackColor={{ false: colors.borderStrong, true: colors.primary }}
-                    thumbColor="#FFFFFF"
+                    accessibilityLabel="Escalate volume if not dismissed"
                   />
                 </View>
               </Card>

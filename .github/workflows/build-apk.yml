@@ -59,6 +59,7 @@ jobs:
           test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/BlockerEngine.kt
           test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/AppBlockerService.kt
           test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/AppUpdaterModule.kt
+          test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/UpdateDownloadService.kt
           test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/FocusDnsVpnService.kt
           test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/StudentAlarmEngine.kt
           test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/AlarmRingingService.kt

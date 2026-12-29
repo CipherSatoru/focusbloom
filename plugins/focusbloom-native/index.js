@@ -316,6 +316,23 @@ const withFocusBloomNative = (config) => {
       ],
     });
 
+    // Background Resilient APK Update Download Service (continues across app close / tab switches)
+    upsertByName(app.service, `${NATIVE_PKG}.UpdateDownloadService`, {
+      $: {
+        'android:name': `${NATIVE_PKG}.UpdateDownloadService`,
+        'android:exported': 'false',
+        'android:foregroundServiceType': 'specialUse',
+      },
+      property: [
+        {
+          $: {
+            'android:name': 'android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE',
+            'android:value': 'Downloads and cryptographically verifies FocusBloom self-update APKs reliably in the background.',
+          },
+        },
+      ],
+    });
+
     // Scheduled Wake-Up Alarm Receiver (Direct Boot Aware)
     upsertByName(app.receiver, `${NATIVE_PKG}.AlarmReceiver`, {
       $: {

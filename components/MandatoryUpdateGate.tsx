@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   Alert,
   Modal,
@@ -15,11 +15,10 @@ import { Button } from '@/components/ui/Button';
 import { ProgressBar } from '@/components/ui/ProgressBar';
 import { DownloadIcon, ShieldIcon } from '@/components/icons/Icons';
 import { useStore } from '@/store';
-import type { UpdateDownloadProgress } from '@/types';
 import {
   downloadAndInstallUpdate,
   openInstallUnknownAppsSettings,
-  subscribeUpdateDownloadProgress,
+  triggerAutoUpdateCheckAndInstall,
 } from '@/native/FocusNative';
 
 /**
@@ -32,36 +31,48 @@ export const MandatoryUpdateGate: React.FC = () => {
   const insets = useSafeAreaInsets();
   const updateExpiry = useStore((s) => s.updateExpiry);
   const updateInfo = useStore((s) => s.updateInfo);
+  const autoUpdateStatus = useStore((s) => s.autoUpdateStatus);
+  const updateDownload = useStore((s) => s.updateDownload);
   const ringingAlarm = useStore((s) => s.ringingAlarm);
   const checkUpdates = useStore((s) => s.checkUpdates);
   const refreshUpdateExpiry = useStore((s) => s.refreshUpdateExpiry);
 
   const [checking, setChecking] = useState(false);
-  const [installing, setInstalling] = useState(false);
+  const [launching, setLaunching] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [needsInstallPerm, setNeedsInstallPerm] = useState(false);
-  const [progress, setProgress] = useState<UpdateDownloadProgress | null>(null);
 
   const shouldLockOut = Boolean(updateExpiry?.expired && !ringingAlarm?.active);
-
-  useEffect(() => {
-    if (!shouldLockOut) return;
-    const unsub = subscribeUpdateDownloadProgress((p) => setProgress(p));
-    return unsub;
-  }, [shouldLockOut]);
-
   if (!shouldLockOut || !updateExpiry) return null;
 
+  const isDownloading = Boolean(
+    updateDownload?.active ||
+      updateDownload?.stage === 'downloading' ||
+      updateDownload?.stage === 'verifying'
+  );
   const targetVer = updateInfo?.latestVersion || updateExpiry.targetVersion || 'latest';
   const currentVer = updateInfo?.currentVersion || updateExpiry.currentVersion;
   const isRollback = Boolean(updateInfo?.isRollback || updateExpiry.isRollback);
+  const effectiveError =
+    statusError || (updateDownload?.stage === 'error' ? updateDownload.errorMessage || null : null);
 
   const handleDownloadAndInstall = async () => {
-    setInstalling(true);
+    if (isDownloading) return;
+    setLaunching(true);
     setStatusError(null);
     setNeedsInstallPerm(false);
     try {
       Haptics.selectionAsync().catch(() => {});
+      if (autoUpdateStatus.hasReadyApk) {
+        const autoRes = await triggerAutoUpdateCheckAndInstall();
+        if (autoRes.needsInstallPermission) {
+          setNeedsInstallPerm(true);
+          setStatusError('Allow FocusBloom to install updates first, then tap Install again.');
+          return;
+        }
+        if (autoRes.prompted) return;
+      }
+
       // Ensure a verified release candidate is loaded before downloading
       const latest = await checkUpdates(false);
       if (!latest || !latest.checked) {
@@ -87,8 +98,7 @@ export const MandatoryUpdateGate: React.FC = () => {
         setStatusError(res.message || 'Download could not complete. Try again.');
       }
     } finally {
-      setInstalling(false);
-      setProgress(null);
+      setLaunching(false);
     }
   };
 
@@ -180,40 +190,42 @@ export const MandatoryUpdateGate: React.FC = () => {
             ) : null}
           </Card>
 
-          {progress && (
+          {isDownloading && updateDownload && (
             <View style={styles.progressWrap}>
               <View style={styles.progressHeader}>
                 <Text style={[styles.progressLabel, { color: colors.textSecondary }]}>
-                  {progress.stage === 'verifying'
+                  {updateDownload.stage === 'verifying'
                     ? 'Verifying update security...'
-                    : progress.stage === 'installing'
-                      ? 'Opening Android installer...'
-                      : 'Downloading verified update...'}
+                    : 'Downloading in background...'}
                 </Text>
                 <Text style={[styles.progressLabel, { color: colors.primaryText }]}>
-                  {Math.round(progress.progress)}%
+                  {Math.round(updateDownload.progress)}%
                 </Text>
               </View>
-              <ProgressBar progress={progress.progress / 100} height={8} color={colors.primary} />
+              <ProgressBar progress={updateDownload.progress / 100} height={8} color={colors.primary} />
             </View>
           )}
 
-          {statusError && (
+          {effectiveError && (
             <Card variant="subtle" padding="sm" style={styles.errorCard}>
-              <Text style={[styles.errorText, { color: colors.dangerText }]}>{statusError}</Text>
+              <Text style={[styles.errorText, { color: colors.dangerText }]}>{effectiveError}</Text>
             </Card>
           )}
 
           <Button
             title={
-              installing
-                ? 'Preparing Verified Update...'
-                : isRollback
-                  ? `Switch to Stable v${targetVer}`
-                  : `Download & Install v${targetVer}`
+              isDownloading
+                ? `Downloading ${Math.round(updateDownload?.progress || 0)}%…`
+                : autoUpdateStatus.hasReadyApk
+                  ? `Install v${autoUpdateStatus.readyVersionName}`
+                  : launching
+                    ? 'Starting Download…'
+                    : isRollback
+                      ? `Switch to Stable v${targetVer}`
+                      : `Download & Install v${targetVer}`
             }
             size="lg"
-            loading={installing}
+            loading={launching || isDownloading}
             onPress={handleDownloadAndInstall}
             fullWidth
             style={{ marginTop: 18 }}

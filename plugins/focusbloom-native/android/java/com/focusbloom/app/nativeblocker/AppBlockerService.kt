@@ -165,7 +165,12 @@ class AppBlockerService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         BlockerEngine.init(this)
-        ProtectionWatchdogService.ensureRunning(this)
+        val plan = BlockerEngine.getPlan(this)
+        val hasActiveGuard = BlockerEngine.isStrictProtectionActive(this) ||
+            (plan != null && (plan.blockAllSocial || plan.rules.isNotEmpty() || plan.customBlockedDomains.isNotEmpty()))
+        if (hasActiveGuard) {
+            ProtectionWatchdogService.ensureRunning(this)
+        }
         refreshBrowserCache()
         refreshLauncherCache()
         handler.removeCallbacks(quotaTickRunnable)
