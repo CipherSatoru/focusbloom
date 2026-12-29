@@ -480,7 +480,7 @@ export async function openExactAlarmSettings(): Promise<boolean> {
 
 export async function getCurrentAppVersion(): Promise<{ versionName: string; versionCode: number }> {
   if (!isAndroidNative || !AppUpdater) {
-    return { versionName: '2.2.0', versionCode: 5 };
+    return { versionName: '2.2.1', versionCode: 6 };
   }
   return AppUpdater.getCurrentVersion();
 }
@@ -490,8 +490,8 @@ export async function checkForAppUpdates(): Promise<UpdateCheckResult> {
     return {
       checked: true,
       updateAvailable: false,
-      currentVersion: '2.2.0',
-      latestVersion: '2.2.0',
+      currentVersion: '2.2.1',
+      latestVersion: '2.2.1',
       apkSizeBytes: 0,
       releaseNotes: '',
       hasChecksum: true,

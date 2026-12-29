@@ -1,6 +1,6 @@
-import React from 'react';
-import { View, TouchableOpacity, Text, StyleSheet } from 'react-native';
-import { useRouter, usePathname } from 'expo-router';
+import React, { useEffect, useRef, useState } from 'react';
+import { View, TouchableOpacity, Text, StyleSheet, Animated, LayoutChangeEvent } from 'react-native';
+import type { BottomTabBarProps } from '@react-navigation/bottom-tabs';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { useTheme } from '@/theme/ThemeProvider';
@@ -11,48 +11,71 @@ import {
   TrophyIcon,
 } from '@/components/icons/Icons';
 
-interface TabDef {
-  key: string;
-  route: '/' | '/plan' | '/focus' | '/progress';
+interface TabMeta {
   label: string;
   renderIcon: (color: string) => React.ReactNode;
 }
 
-const TABS: TabDef[] = [
-  {
-    key: 'home',
-    route: '/',
+const TAB_META: Record<string, TabMeta> = {
+  index: {
     label: 'Home',
     renderIcon: (color) => <HomeIcon size={20} color={color} />,
   },
-  {
-    key: 'plan',
-    route: '/plan',
+  plan: {
     label: 'Plan',
     renderIcon: (color) => <CalendarIcon size={20} color={color} />,
   },
-  {
-    key: 'focus',
-    route: '/focus',
+  focus: {
     label: 'Focus',
     renderIcon: (color) => <ClockIcon size={20} color={color} />,
   },
-  {
-    key: 'levels',
-    route: '/progress',
+  progress: {
     label: 'Levels',
     renderIcon: (color) => <TrophyIcon size={20} color={color} />,
   },
-];
+};
 
-export const BottomNav: React.FC = () => {
+const PILL_WIDTH = 56;
+const BAR_HORIZONTAL_PADDING = 8;
+
+export const BottomNav: React.FC<BottomTabBarProps> = ({ state, navigation }) => {
   const { colors, theme } = useTheme();
-  const router = useRouter();
-  const pathname = usePathname();
   const insets = useSafeAreaInsets();
+  const [barWidth, setBarWidth] = useState(0);
+  const pillTranslateX = useRef(new Animated.Value(0)).current;
+  const hasLaidOutRef = useRef(false);
+
+  const tabCount = Math.max(1, state.routes.length);
+  const innerWidth = Math.max(0, barWidth - BAR_HORIZONTAL_PADDING * 2);
+  const slotWidth = innerWidth / tabCount;
+  const targetPillX =
+    slotWidth > 0 ? BAR_HORIZONTAL_PADDING + state.index * slotWidth + (slotWidth - PILL_WIDTH) / 2 : 0;
+
+  useEffect(() => {
+    if (slotWidth <= 0) return;
+    if (!hasLaidOutRef.current) {
+      hasLaidOutRef.current = true;
+      pillTranslateX.setValue(targetPillX);
+      return;
+    }
+    Animated.spring(pillTranslateX, {
+      toValue: targetPillX,
+      useNativeDriver: true,
+      tension: 180,
+      friction: 22,
+    }).start();
+  }, [targetPillX, slotWidth, pillTranslateX]);
+
+  const handleBarLayout = (e: LayoutChangeEvent) => {
+    const nextWidth = e.nativeEvent.layout.width;
+    if (Math.abs(nextWidth - barWidth) > 0.5) {
+      setBarWidth(nextWidth);
+    }
+  };
 
   return (
     <View
+      onLayout={handleBarLayout}
       style={[
         styles.bar,
         {
@@ -62,32 +85,49 @@ export const BottomNav: React.FC = () => {
         },
       ]}
     >
-      {TABS.map((tab) => {
-        const active =
-          tab.route === '/'
-            ? pathname === '/' || pathname === '/index'
-            : pathname.startsWith(tab.route);
+      {slotWidth > 0 && (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.slidingPill,
+            {
+              backgroundColor: colors.primarySoft,
+              transform: [{ translateX: pillTranslateX }],
+            },
+          ]}
+        />
+      )}
+
+      {state.routes.map((route, index) => {
+        const active = state.index === index;
+        const meta = TAB_META[route.name] ?? {
+          label: route.name,
+          renderIcon: (color: string) => <HomeIcon size={20} color={color} />,
+        };
         const iconColor = active ? colors.primaryText : colors.textMuted;
 
         return (
           <TouchableOpacity
-            key={tab.key}
+            key={route.key}
+            accessibilityRole="button"
+            accessibilityState={active ? { selected: true } : {}}
+            accessibilityLabel={meta.label}
             onPress={() => {
-              if (!active) {
+              const event = navigation.emit({
+                type: 'tabPress',
+                target: route.key,
+                canPreventDefault: true,
+              });
+              if (!active && !event.defaultPrevented) {
                 Haptics.selectionAsync().catch(() => {});
-                router.replace(tab.route);
+                navigation.navigate(route.name, route.params);
               }
             }}
             activeOpacity={0.75}
             style={styles.item}
           >
-            <View
-              style={[
-                styles.pill,
-                active && { backgroundColor: colors.primarySoft },
-              ]}
-            >
-              {tab.renderIcon(iconColor)}
+            <View style={styles.pillSlot}>
+              {meta.renderIcon(iconColor)}
             </View>
             <Text
               style={[
@@ -101,7 +141,7 @@ export const BottomNav: React.FC = () => {
                 },
               ]}
             >
-              {tab.label}
+              {meta.label}
             </Text>
           </TouchableOpacity>
         );
@@ -113,9 +153,18 @@ export const BottomNav: React.FC = () => {
 const styles = StyleSheet.create({
   bar: {
     flexDirection: 'row',
+    position: 'relative',
     borderTopWidth: StyleSheet.hairlineWidth,
     paddingTop: 8,
-    paddingHorizontal: 8,
+    paddingHorizontal: BAR_HORIZONTAL_PADDING,
+  },
+  slidingPill: {
+    position: 'absolute',
+    top: 8,
+    left: 0,
+    width: PILL_WIDTH,
+    height: 30,
+    borderRadius: 999,
   },
   item: {
     flex: 1,
@@ -123,9 +172,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 4,
   },
-  pill: {
-    paddingHorizontal: 18,
-    paddingVertical: 5,
+  pillSlot: {
+    width: PILL_WIDTH,
+    height: 30,
     borderRadius: 999,
     alignItems: 'center',
     justifyContent: 'center',

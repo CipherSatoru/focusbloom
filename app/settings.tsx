@@ -68,7 +68,7 @@ export default function SettingsScreen() {
   const hydrateFromNative = useStore((s) => s.hydrateFromNative);
   const setGuideModalOpen = useStore((s) => s.setGuideModalOpen);
 
-  const [versionText, setVersionText] = useState('2.2.0');
+  const [versionText, setVersionText] = useState('2.2.1');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<UpdateDownloadProgress | null>(null);

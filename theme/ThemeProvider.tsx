@@ -1,5 +1,7 @@
 import React, { createContext, useContext, useEffect, ReactNode } from 'react';
 import { useColorScheme } from 'react-native';
+import * as SystemUI from 'expo-system-ui';
+import { StatusBar } from 'expo-status-bar';
 import { theme, lightColors, darkColors, ColorPalette, AppTheme } from '@/theme/index';
 import { useStore } from '@/store';
 import { setNativeThemePreference } from '@/native/FocusNative';
@@ -35,6 +37,10 @@ export const ThemeProvider = ({ children }: { children: ReactNode }) => {
     setNativeThemePreference(themeMode).catch(() => {});
   }, [themeMode]);
 
+  useEffect(() => {
+    SystemUI.setBackgroundColorAsync(activeColors.background).catch(() => {});
+  }, [activeColors.background]);
+
   return (
     <ThemeContext.Provider
       value={{
@@ -45,6 +51,7 @@ export const ThemeProvider = ({ children }: { children: ReactNode }) => {
         setThemeMode: setStoreThemeMode,
       }}
     >
+      <StatusBar style={isDark ? 'light' : 'dark'} backgroundColor="transparent" translucent />
       {children}
     </ThemeContext.Provider>
   );

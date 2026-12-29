@@ -15,7 +15,6 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { useTheme } from '@/theme/ThemeProvider';
 import { Header } from '@/components/Header';
-import { BottomNav } from '@/components/BottomNav';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { ProgressBar } from '@/components/ui/ProgressBar';
@@ -356,7 +355,7 @@ export default function HomeScreen() {
                 <Text style={[styles.caption, { color: colors.textMuted }]}>
                   {Math.round(planProgress.percent * 100)}% completed
                 </Text>
-                <TouchableOpacity onPress={() => router.push('/plan')}>
+                <TouchableOpacity onPress={() => router.navigate('/plan')}>
                   <Text style={[styles.linkText, { color: colors.primaryText }]}>
                     View or tighten
                   </Text>
@@ -375,7 +374,7 @@ export default function HomeScreen() {
             <View style={[styles.rowStart, { marginTop: 14, gap: 10 }]}>
               <Button
                 title="Create Strict Plan"
-                onPress={() => router.push('/plan')}
+                onPress={() => router.navigate('/plan')}
                 style={{ flex: 1 }}
               />
               <Button
@@ -418,7 +417,7 @@ export default function HomeScreen() {
         <View style={[styles.metricsRow, styles.gap]}>
           <TouchableOpacity
             activeOpacity={0.8}
-            onPress={() => router.push('/progress')}
+            onPress={() => router.navigate('/progress')}
             style={[styles.metricTile, { backgroundColor: colors.surface }]}
           >
             <ZapIcon size={16} color={colors.primaryText} />
@@ -432,7 +431,7 @@ export default function HomeScreen() {
 
           <TouchableOpacity
             activeOpacity={0.8}
-            onPress={() => router.push('/progress')}
+            onPress={() => router.navigate('/progress')}
             style={[styles.metricTile, { backgroundColor: colors.surface }]}
           >
             <FlameIcon size={16} color={colors.warningText} />
@@ -446,7 +445,7 @@ export default function HomeScreen() {
 
           <TouchableOpacity
             activeOpacity={0.8}
-            onPress={() => router.push('/progress')}
+            onPress={() => router.navigate('/progress')}
             style={[styles.metricTile, { backgroundColor: colors.surface }]}
           >
             <ShieldIcon size={16} color={colors.successText} />
@@ -471,7 +470,7 @@ export default function HomeScreen() {
             <Button
               title="Study Mode"
               variant="outline"
-              onPress={() => router.push('/focus')}
+              onPress={() => router.navigate('/focus')}
               style={{ flex: 1 }}
             />
           </View>
@@ -482,7 +481,7 @@ export default function HomeScreen() {
           <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
             Your Active Limits
           </Text>
-          <TouchableOpacity onPress={() => router.push('/plan')}>
+          <TouchableOpacity onPress={() => router.navigate('/plan')}>
             <Text style={[styles.linkText, { color: colors.primaryText }]}>Manage</Text>
           </TouchableOpacity>
         </View>
@@ -613,8 +612,6 @@ export default function HomeScreen() {
           </Pressable>
         </Pressable>
       </Modal>
-
-      <BottomNav />
     </View>
   );
 }

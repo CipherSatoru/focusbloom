@@ -15,7 +15,6 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { useTheme } from '@/theme/ThemeProvider';
 import { Header } from '@/components/Header';
-import { BottomNav } from '@/components/BottomNav';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { ProgressBar } from '@/components/ui/ProgressBar';
@@ -1089,8 +1088,6 @@ export default function FocusScreen() {
           )}
         </View>
       </Modal>
-
-      <BottomNav />
     </View>
   );
 }

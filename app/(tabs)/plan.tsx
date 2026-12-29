@@ -14,7 +14,6 @@ import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '@/theme/ThemeProvider';
 import { Header } from '@/components/Header';
-import { BottomNav } from '@/components/BottomNav';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { ProgressBar } from '@/components/ui/ProgressBar';
@@ -91,6 +90,7 @@ export default function PlanScreen() {
 
   // UI disclosure state (keeps main screen clean & uncluttered)
   const [editingAppPkg, setEditingAppPkg] = useState<string | null>(null);
+  const [pickerCustomPkg, setPickerCustomPkg] = useState<string | null>(null);
   const [showAppPicker, setShowAppPicker] = useState(false);
   const [pickerFilter, setPickerFilter] = useState<'all' | 'social'>('all');
   const [appSearch, setAppSearch] = useState('');
@@ -169,7 +169,11 @@ export default function PlanScreen() {
   const getLockedMaxSecondsForApp = (pkg: string): number | null => {
     if (!isLocked || !existingPlan) return null;
     if (pkg in existingPlan.rules) return existingPlan.rules[pkg];
-    if (existingPlan.blockAllSocial && DEFAULT_SOCIAL_APPS.some((d) => d.packageName === pkg)) {
+    if (
+      existingPlan.blockAllSocial &&
+      (DEFAULT_SOCIAL_APPS.some((d) => d.packageName === pkg) ||
+        installedApps.some((a) => a.packageName === pkg && a.isSocial))
+    ) {
       return 0;
     }
     return null;
@@ -199,6 +203,7 @@ export default function PlanScreen() {
     }
     Haptics.selectionAsync().catch(() => {});
     if (editingAppPkg === pkg) setEditingAppPkg(null);
+    if (pickerCustomPkg === pkg) setPickerCustomPkg(null);
     setRules((prev) => {
       const next = { ...prev };
       delete next[pkg];
@@ -677,28 +682,41 @@ export default function PlanScreen() {
                           </TouchableOpacity>
                         );
                       })}
-                      <TouchableOpacity
-                        onPress={() =>
-                          setEditingAppPkg(isExpanded ? null : item.packageName)
-                        }
-                        style={[
-                          styles.quickChip,
-                          {
-                            backgroundColor: isExpanded ? colors.primarySoft : colors.surfaceAlt,
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.quickChipText,
-                            {
-                              color: isExpanded ? colors.primaryText : colors.textSecondary,
-                            },
-                          ]}
-                        >
-                          {isExpanded ? 'Hide Custom' : 'Custom'}
-                        </Text>
-                      </TouchableOpacity>
+                      {(() => {
+                        const isCustomSelected = ![0, 15, 30, 60].includes(totalMins);
+                        return (
+                          <TouchableOpacity
+                            onPress={() =>
+                              setEditingAppPkg(isExpanded ? null : item.packageName)
+                            }
+                            style={[
+                              styles.quickChip,
+                              {
+                                backgroundColor: isCustomSelected
+                                  ? colors.primary
+                                  : isExpanded
+                                    ? colors.primarySoft
+                                    : colors.surfaceAlt,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.quickChipText,
+                                {
+                                  color: isCustomSelected
+                                    ? colors.onPrimary
+                                    : isExpanded
+                                      ? colors.primaryText
+                                      : colors.textSecondary,
+                                },
+                              ]}
+                            >
+                              {isExpanded ? 'Hide Custom' : 'Custom'}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })()}
                     </View>
                   )}
 
@@ -1153,7 +1171,10 @@ export default function PlanScreen() {
       <Modal
         visible={showAppPicker}
         animationType="slide"
-        onRequestClose={() => setShowAppPicker(false)}
+        onRequestClose={() => {
+          setPickerCustomPkg(null);
+          setShowAppPicker(false);
+        }}
       >
         <View
           style={[
@@ -1167,7 +1188,14 @@ export default function PlanScreen() {
         >
           <View style={styles.pickerHeader}>
             <Text style={[styles.pickerTitle, { color: colors.textPrimary }]}>Select Apps</Text>
-            <Button title="Done" size="sm" onPress={() => setShowAppPicker(false)} />
+            <Button
+              title="Done"
+              size="sm"
+              onPress={() => {
+                setPickerCustomPkg(null);
+                setShowAppPicker(false);
+              }}
+            />
           </View>
 
           <TextInput
@@ -1206,7 +1234,10 @@ export default function PlanScreen() {
             })}
           </View>
 
-          <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
+          <ScrollView
+            contentContainerStyle={{ paddingBottom: 40 }}
+            keyboardShouldPersistTaps="handled"
+          >
             {filteredPickerApps.length === 0 ? (
               <Card padding="lg" style={{ marginTop: 10 }}>
                 <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
@@ -1226,6 +1257,10 @@ export default function PlanScreen() {
                 const maxLockedMins = maxLockedSec !== null ? Math.floor(maxLockedSec / 60) : 24 * 60;
                 const defaultAddSec = maxLockedSec !== null ? Math.min(30 * 60, maxLockedSec) : 30 * 60;
                 const curMins = alreadyAdded ? Math.round((rules[app.packageName] ?? 0) / 60) : Math.round(defaultAddSec / 60);
+                const curHrs = Math.floor(curMins / 60);
+                const curRemMins = curMins % 60;
+                const isCustomOpen = pickerCustomPkg === app.packageName;
+                const isCustomSelected = ![0, 15, 30, 45, 60].includes(curMins);
                 return (
                   <View
                     key={app.packageName}
@@ -1280,45 +1315,113 @@ export default function PlanScreen() {
                     </TouchableOpacity>
 
                     {alreadyAdded && !lockedApp && (
-                      <View style={[styles.quickChipsRow, { marginTop: 8, paddingLeft: 48 }]}>
-                        {[0, 15, 30, 45, 60].map((m) => {
-                          const disabledByLock = m > maxLockedMins;
-                          const selected = curMins === m;
-                          return (
-                            <TouchableOpacity
-                              key={m}
-                              disabled={disabledByLock}
-                              onPress={() => handleUpdateAppSeconds(app.packageName, m * 60)}
-                              style={[
-                                styles.quickChip,
-                                {
-                                  backgroundColor: selected
-                                    ? m === 0
-                                      ? colors.danger
-                                      : colors.primary
-                                    : colors.surface,
-                                  opacity: disabledByLock ? 0.35 : 1,
-                                },
-                              ]}
-                            >
-                              <Text
+                      <>
+                        <View style={[styles.quickChipsRow, { marginTop: 8, paddingLeft: 48 }]}>
+                          {[0, 15, 30, 45, 60].map((m) => {
+                            const disabledByLock = m > maxLockedMins;
+                            const selected = curMins === m;
+                            return (
+                              <TouchableOpacity
+                                key={m}
+                                disabled={disabledByLock}
+                                onPress={() => handleUpdateAppSeconds(app.packageName, m * 60)}
                                 style={[
-                                  styles.quickChipText,
+                                  styles.quickChip,
                                   {
-                                    color: selected
+                                    backgroundColor: selected
                                       ? m === 0
-                                        ? colors.onDanger
-                                        : colors.onPrimary
-                                      : colors.textPrimary,
+                                        ? colors.danger
+                                        : colors.primary
+                                      : colors.surface,
+                                    opacity: disabledByLock ? 0.35 : 1,
                                   },
                                 ]}
                               >
-                                {m === 0 ? 'Block' : `${m}m`}
-                              </Text>
-                            </TouchableOpacity>
-                          );
-                        })}
-                      </View>
+                                <Text
+                                  style={[
+                                    styles.quickChipText,
+                                    {
+                                      color: selected
+                                        ? m === 0
+                                          ? colors.onDanger
+                                          : colors.onPrimary
+                                        : colors.textPrimary,
+                                    },
+                                  ]}
+                                >
+                                  {m === 0 ? 'Block' : `${m}m`}
+                                </Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                          <TouchableOpacity
+                            disabled={maxLockedMins === 0}
+                            onPress={() => {
+                              Haptics.selectionAsync().catch(() => {});
+                              setPickerCustomPkg(isCustomOpen ? null : app.packageName);
+                            }}
+                            style={[
+                              styles.quickChip,
+                              {
+                                backgroundColor: isCustomSelected
+                                  ? colors.primary
+                                  : isCustomOpen
+                                    ? colors.primarySoft
+                                    : colors.surface,
+                                opacity: maxLockedMins === 0 ? 0.35 : 1,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.quickChipText,
+                                {
+                                  color: isCustomSelected
+                                    ? colors.onPrimary
+                                    : isCustomOpen
+                                      ? colors.primaryText
+                                      : colors.textSecondary,
+                                },
+                              ]}
+                            >
+                              {isCustomOpen ? 'Hide Custom' : 'Custom'}
+                            </Text>
+                          </TouchableOpacity>
+                        </View>
+
+                        {isCustomOpen && (
+                          <View style={styles.pickerCustomBox}>
+                            <TimeDurationPicker
+                              compact
+                              fields={[
+                                {
+                                  key: 'hours',
+                                  label: 'Hours / day',
+                                  value: curHrs,
+                                  min: 0,
+                                  max: Math.floor(maxLockedMins / 60),
+                                },
+                                {
+                                  key: 'minutes',
+                                  label: 'Min / day',
+                                  value: curRemMins,
+                                  min: 0,
+                                  max:
+                                    curHrs === Math.floor(maxLockedMins / 60)
+                                      ? maxLockedMins % 60
+                                      : 59,
+                                },
+                              ]}
+                              onChange={(k, v) => {
+                                const nextH = k === 'hours' ? v : curHrs;
+                                const nextM = k === 'minutes' ? v : curRemMins;
+                                const nextTotalMins = Math.min(maxLockedMins, nextH * 60 + nextM);
+                                handleUpdateAppSeconds(app.packageName, nextTotalMins * 60);
+                              }}
+                            />
+                          </View>
+                        )}
+                      </>
                     )}
                   </View>
                 );
@@ -1327,8 +1430,6 @@ export default function PlanScreen() {
           </ScrollView>
         </View>
       </Modal>
-
-      <BottomNav />
     </View>
   );
 }
@@ -1451,4 +1552,5 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   pickerStatusPill: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999 },
+  pickerCustomBox: { marginTop: 10 },
 });

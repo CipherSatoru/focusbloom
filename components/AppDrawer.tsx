@@ -48,7 +48,11 @@ export const AppDrawer: React.FC = () => {
   const closeAndNavigate = (route: '/settings' | '/' | '/plan' | '/focus' | '/progress') => {
     setDrawerOpen(false);
     Haptics.selectionAsync().catch(() => {});
-    router.push(route);
+    if (route === '/settings') {
+      router.push(route);
+    } else {
+      router.navigate(route);
+    }
   };
 
   const handleSyncDomains = async () => {

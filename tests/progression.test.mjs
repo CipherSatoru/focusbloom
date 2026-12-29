@@ -257,13 +257,15 @@ test('Native modules enforce Device Admin result, precision tamper/browser guard
 
 test('UI screens contain zero raw emojis as UI chrome and complete light/dark theme tokens', () => {
   const files = [
-    'app/index.tsx',
-    'app/plan.tsx',
-    'app/focus.tsx',
-    'app/progress.tsx',
+    'app/(tabs)/_layout.tsx',
+    'app/(tabs)/index.tsx',
+    'app/(tabs)/plan.tsx',
+    'app/(tabs)/focus.tsx',
+    'app/(tabs)/progress.tsx',
     'app/settings.tsx',
     'app/alarm-ring.tsx',
     'components/AppDrawer.tsx',
+    'components/BottomNav.tsx',
     'components/OnboardingGuide.tsx',
     'components/RestrictedSettingsGuideModal.tsx',
   ];
@@ -272,6 +274,11 @@ test('UI screens contain zero raw emojis as UI chrome and complete light/dark th
     const content = fs.readFileSync(path.resolve(f), 'utf8');
     assert.equal(emojiRegex.test(content), false, `Found raw emoji in ${f}`);
   }
+  const tabsLayout = fs.readFileSync(path.resolve('app/(tabs)/_layout.tsx'), 'utf8');
+  assert.ok(tabsLayout.includes("animation: 'shift'"), 'Tabs layout must use smooth shift animation');
+  assert.ok(tabsLayout.includes('detachInactiveScreens={false}'), 'Tabs layout must keep scenes attached to prevent Android flash');
+  const planScreen = fs.readFileSync(path.resolve('app/(tabs)/plan.tsx'), 'utf8');
+  assert.ok(planScreen.includes('pickerCustomPkg'), 'Select Apps modal must support inline Custom time picker');
 });
 
 test('JS-to-Kotlin @ReactMethod bridge contract has zero mismatched method names', () => {

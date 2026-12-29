@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { AppState, AppStateStatus } from 'react-native';
+import { AppState, AppStateStatus, View } from 'react-native';
 import { Stack, usePathname, useRouter } from 'expo-router';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
@@ -55,20 +55,17 @@ function RootNavigator() {
   }, [ringingAlarm?.active, pathname, router]);
 
   return (
-    <>
+    <View style={{ flex: 1, backgroundColor: colors.background }}>
       <Stack
         screenOptions={{
           headerShown: false,
           contentStyle: { backgroundColor: colors.background },
-          animation: 'fade',
+          animation: 'slide_from_right',
         }}
       >
-        <Stack.Screen name="index" />
-        <Stack.Screen name="plan" />
-        <Stack.Screen name="focus" />
-        <Stack.Screen name="progress" />
-        <Stack.Screen name="settings" />
-        <Stack.Screen name="alarm-ring" options={{ gestureEnabled: false }} />
+        <Stack.Screen name="(tabs)" options={{ animation: 'none' }} />
+        <Stack.Screen name="settings" options={{ animation: 'slide_from_right' }} />
+        <Stack.Screen name="alarm-ring" options={{ gestureEnabled: false, animation: 'fade' }} />
       </Stack>
       <AppDrawer />
       <OnboardingGuide />
@@ -76,7 +73,7 @@ function RootNavigator() {
         visible={restrictedGuideOpen}
         onClose={() => setRestrictedGuideOpen(false)}
       />
-    </>
+    </View>
   );
 }
 

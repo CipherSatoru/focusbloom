@@ -567,7 +567,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         try {
             val info = getInstalledPackageInfo()
             val map = Arguments.createMap().apply {
-                putString("versionName", info.versionName ?: "2.2.0")
+                putString("versionName", info.versionName ?: "2.2.1")
                 putDouble("versionCode", getLongVersionCodeCompat(info).toDouble())
             }
             promise.resolve(map)
@@ -623,7 +623,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         executor.execute {
             try {
                 val installed = getInstalledPackageInfo()
-                val currentVersionName = installed.versionName ?: "2.2.0"
+                val currentVersionName = installed.versionName ?: "2.2.1"
                 val currentVersionCode = getLongVersionCodeCompat(installed)
 
                 val plan = BlockerEngine.getPlan(reactContext)
@@ -737,8 +737,8 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                 val res = Arguments.createMap().apply {
                     putBoolean("checked", false)
                     putBoolean("updateAvailable", false)
-                    putString("currentVersion", "2.2.0")
-                    putString("latestVersion", "2.2.0")
+                    putString("currentVersion", "2.2.1")
+                    putString("latestVersion", "2.2.1")
                     putDouble("apkSizeBytes", 0.0)
                     putString("releaseNotes", "")
                     putBoolean("hasChecksum", false)
