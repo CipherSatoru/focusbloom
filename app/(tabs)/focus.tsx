@@ -43,6 +43,7 @@ import {
 } from '@/native/FocusNative';
 import {
   daysUntilIsoDate,
+  estimateFocusSessionXp,
   formatCountdownClock,
   formatTime12h,
 } from '@/utils/progression';
@@ -142,13 +143,33 @@ export default function FocusScreen() {
     }
   };
 
-  const handleEndFocus = async () => {
-    const res = await endFocusSessionEarly();
-    if (!res.success) {
-      Alert.alert('Strict Focus Active', res.message);
-    } else {
-      await hydrateFromNative();
-    }
+  const handleEndFocus = () => {
+    const willPenalize = Boolean(
+      activeSession &&
+        activeSession.targetDurationSeconds >= 300 &&
+        activeSession.remainingSeconds > 30
+    );
+    Alert.alert(
+      'End Focus Session Early?',
+      willPenalize
+        ? 'Stopping early forfeits this session’s XP and deducts −65 XP (Broken Focus penalty). Stay locked in to protect your level.'
+        : 'Stopping early forfeits any XP for this session. Are you sure you want to end it now?',
+      [
+        { text: 'Keep Studying', style: 'cancel' },
+        {
+          text: willPenalize ? 'Quit (−65 XP)' : 'End Session',
+          style: 'destructive',
+          onPress: async () => {
+            const res = await endFocusSessionEarly();
+            if (!res.success) {
+              Alert.alert('Strict Focus Active', res.message);
+            } else {
+              await hydrateFromNative();
+            }
+          },
+        },
+      ]
+    );
   };
 
   const handleUpdatePing = async (enabled: boolean, intervalMins: number) => {
@@ -459,13 +480,13 @@ export default function FocusScreen() {
                   }}
                 />
 
-                <View style={[styles.rowBetween, { marginTop: 16, marginBottom: 16 }]}>
+                <View style={[styles.rowBetween, { marginTop: 16, marginBottom: 12 }]}>
                   <View style={{ flex: 1, marginRight: 10 }}>
                     <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
-                      Strict Mode (No Cancel)
+                      Strict Mode (No Cancel · +35% XP)
                     </Text>
                     <Text style={[styles.caption, { color: colors.textSecondary }]}>
-                      Cannot end early once started. Earns Focus XP when completed.
+                      Cannot end early. 45m+ Strict sessions also earn +1 Gold Coin (max 1/day).
                     </Text>
                   </View>
                   <ToggleSwitch
@@ -474,6 +495,39 @@ export default function FocusScreen() {
                     accessibilityLabel="Strict Mode (No Cancel)"
                   />
                 </View>
+
+                {(() => {
+                  const totalMins = Math.floor((focusHours * 3600 + focusMinutes * 60 + focusSeconds) / 60);
+                  const estXp = estimateFocusSessionXp(totalMins, strictFocus);
+                  const earnsCoin = strictFocus && totalMins >= 45;
+                  return (
+                    <View
+                      style={{
+                        borderRadius: 12,
+                        paddingHorizontal: 12,
+                        paddingVertical: 9,
+                        marginBottom: 14,
+                        backgroundColor: strictFocus ? colors.primarySoft : colors.surfaceAlt,
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.caption,
+                          {
+                            color: strictFocus ? colors.primaryText : colors.textSecondary,
+                            fontWeight: '600',
+                          },
+                        ]}
+                      >
+                        {totalMins < 5
+                          ? 'Set 5+ minutes to earn Focus XP (45m+ Strict earns +1 Gold Coin).'
+                          : strictFocus
+                            ? `Projected reward: +${estXp} XP (+35% Strict bonus)${earnsCoin ? ' · +1 Gold Coin' : ''}`
+                            : `Projected reward: +${estXp} XP · Quitting early deducts −65 XP`}
+                      </Text>
+                    </View>
+                  );
+                })()}
 
                 <Button
                   title="Start Focus Session"
@@ -515,7 +569,7 @@ export default function FocusScreen() {
                       Enable periodic check-in ping
                     </Text>
                     <Text style={[styles.caption, { color: colors.textSecondary }]}>
-                      Prompts a 5-character code while studying. Ignore for 60s and an escalating alarm rings.
+                      Prompts a 5-character code while studying. Answer on time for +20 XP; ignore for 60s and an alarm rings (−75 XP).
                     </Text>
                   </View>
                   <ToggleSwitch
@@ -577,6 +631,12 @@ export default function FocusScreen() {
                 <Text style={[styles.addBtnText, { color: colors.primaryText }]}>New Alarm</Text>
               </TouchableOpacity>
             </View>
+
+            <Card variant="subtle" padding="sm" style={styles.gap}>
+              <Text style={[styles.microSub, { color: colors.textSecondary, paddingHorizontal: 4 }]}>
+                Complete within 5m for +65 XP. Unanswered alarms auto-snooze 5m / ring 1m for 30m (−75 XP), then stop (−200 XP & streak reset).
+              </Text>
+            </Card>
 
             {alarms.length === 0 ? (
               <Card padding="lg" style={styles.gap}>
@@ -671,7 +731,7 @@ export default function FocusScreen() {
         {segment === 'habits' && (
           <>
             <Text style={[styles.sectionTitle, { color: colors.textPrimary, marginBottom: 10 }]}>
-              Daily Habits (+30 XP each)
+              Daily Habits (+25 XP each)
             </Text>
             <Card padding="sm" style={styles.gap}>
               {habits.map((h, idx) => {

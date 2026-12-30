@@ -447,6 +447,15 @@ class AppBlockerModule(private val reactContext: ReactApplicationContext) :
                 }
             }
 
+            val mutedNotifSet = mutableSetOf<String>()
+            val mutedNotifArr = obj.optJSONArray("mutedNotificationPackages")
+            if (mutedNotifArr != null) {
+                for (i in 0 until mutedNotifArr.length()) {
+                    val pkg = mutedNotifArr.optString(i, "").trim()
+                    if (pkg.isNotEmpty()) mutedNotifSet.add(pkg)
+                }
+            }
+
             val (ok, msg) = BlockerEngine.commitOrUpdatePlan(
                 context = reactContext,
                 planId = obj.optString("planId", "plan-${System.currentTimeMillis()}"),
@@ -459,7 +468,8 @@ class AppBlockerModule(private val reactContext: ReactApplicationContext) :
                 durationDays = obj.optInt("durationDays", 30),
                 activeDaysOfWeek = daysSet,
                 rules = rulesMap,
-                customBlockedDomains = domainsSet
+                customBlockedDomains = domainsSet,
+                mutedNotificationPackages = mutedNotifSet
             )
 
             if (ok) {
@@ -477,6 +487,20 @@ class AppBlockerModule(private val reactContext: ReactApplicationContext) :
             promise.resolve(res)
         } catch (e: Exception) {
             promise.reject("COMMIT_PLAN_ERR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun redeemGoldCoinsForExtraMinute(packageName: String, promise: Promise) {
+        try {
+            val (ok, msg) = BlockerEngine.redeemGoldCoinsForExtraMinute(reactContext, packageName)
+            val res = Arguments.createMap().apply {
+                putBoolean("success", ok)
+                putString("message", msg)
+            }
+            promise.resolve(res)
+        } catch (e: Exception) {
+            promise.reject("COIN_REDEEM_ERR", e.message, e)
         }
     }
 

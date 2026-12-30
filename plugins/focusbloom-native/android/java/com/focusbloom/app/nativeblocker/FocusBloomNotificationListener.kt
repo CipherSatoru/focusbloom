@@ -37,8 +37,7 @@ class FocusBloomNotificationListener : NotificationListenerService() {
         val pkg = sbn.packageName ?: return
         if (pkg == packageName) return
 
-        val decision = BlockerEngine.evaluatePackageBlock(this, pkg)
-        if (decision.blocked) {
+        if (BlockerEngine.shouldBlockNotification(this, pkg)) {
             try {
                 cancelNotification(sbn.key)
             } catch (_: Exception) {
@@ -52,8 +51,7 @@ class FocusBloomNotificationListener : NotificationListenerService() {
             for (sbn in active) {
                 val pkg = sbn.packageName ?: continue
                 if (pkg == context.packageName) continue
-                val decision = BlockerEngine.evaluatePackageBlock(context, pkg)
-                if (decision.blocked) {
+                if (BlockerEngine.shouldBlockNotification(context, pkg)) {
                     try {
                         cancelNotification(sbn.key)
                     } catch (_: Exception) {

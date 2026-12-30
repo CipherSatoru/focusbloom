@@ -1,10 +1,12 @@
 package com.focusbloom.app.nativeblocker
 
+import android.app.AppOpsManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import android.os.UserManager
 import android.provider.Settings
@@ -57,7 +59,8 @@ object BlockerEngine {
         val anchoredTzOffsetMs: Long,
         val activeDaysOfWeek: Set<Int>, // Calendar.SUNDAY(1)..Calendar.SATURDAY(7)
         val rules: Map<String, Int>, // packageName -> dailyLimitSeconds (0 = fully blocked)
-        val customBlockedDomains: Set<String>
+        val customBlockedDomains: Set<String>,
+        val mutedNotificationPackages: Set<String> = emptySet()
     )
 
     data class BlockDecision(
@@ -67,6 +70,13 @@ object BlockerEngine {
         val detailMessage: String,
         val usedSecondsToday: Int,
         val limitSecondsToday: Int
+    )
+
+    data class CoinRedeemEligibility(
+        val eligible: Boolean,
+        val goldCoins: Int,
+        val remainingRedemptionsToday: Int,
+        val reason: String = ""
     )
 
     data class ActiveFocusSession(
@@ -82,6 +92,7 @@ object BlockerEngine {
         val syncPlan: CommitmentPlan? = null,
         val releaseAll: Boolean = false,
         val suspendPackages: Set<String> = emptySet(),
+        val unsuspendPackages: Set<String> = emptySet(),
         val markMorningCompleteDay: String? = null,
         val clearStudyPing: Boolean = false
     )
@@ -106,6 +117,9 @@ object BlockerEngine {
         }
         if (action.suspendPackages.isNotEmpty()) {
             FocusBloomDeviceAdmin.suspendPackagesIfOwner(context, action.suspendPackages)
+        }
+        if (action.unsuspendPackages.isNotEmpty()) {
+            FocusBloomDeviceAdmin.unsuspendPackagesIfOwner(context, action.unsuspendPackages)
         }
         if (action.markMorningCompleteDay != null) {
             StudentAlarmEngine.markMorningRoutineComplete(context, action.markMorningCompleteDay)
@@ -232,6 +246,15 @@ object BlockerEngine {
                 }
             }
 
+            val mutedNotifArr = obj.optJSONArray("mutedNotificationPackages")
+            val mutedNotifSet = mutableSetOf<String>()
+            if (mutedNotifArr != null) {
+                for (i in 0 until mutedNotifArr.length()) {
+                    val p = mutedNotifArr.optString(i, "").trim()
+                    if (p.isNotEmpty()) mutedNotifSet.add(p)
+                }
+            }
+
             CommitmentPlan(
                 planId = obj.optString("planId", "plan-default"),
                 name = obj.optString("name", "Focus Plan"),
@@ -246,7 +269,8 @@ object BlockerEngine {
                 anchoredTzOffsetMs = obj.optLong("anchoredTzOffsetMs", TimeZone.getDefault().getOffset(System.currentTimeMillis()).toLong()),
                 activeDaysOfWeek = daysSet,
                 rules = rulesMap,
-                customBlockedDomains = domainsSet
+                customBlockedDomains = domainsSet,
+                mutedNotificationPackages = mutedNotifSet
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to parse plan_json", e)
@@ -283,6 +307,10 @@ object BlockerEngine {
             val domArr = JSONArray()
             plan.customBlockedDomains.sorted().forEach { domArr.put(it) }
             put("customBlockedDomains", domArr)
+
+            val mutedArr = JSONArray()
+            plan.mutedNotificationPackages.sorted().forEach { mutedArr.put(it) }
+            put("mutedNotificationPackages", mutedArr)
         }
         prefs.edit().putString("plan_json", obj.toString()).apply()
     }
@@ -299,7 +327,8 @@ object BlockerEngine {
 
     /**
      * Save or tighten a commitment plan.
-     * Enforces FULL native monotonic immutability (including implicit `blockAllSocial` & sibling rules!).
+     * Enforces FULL native monotonic immutability (including implicit `blockAllSocial`, sibling rules,
+     * and one-way irreversible notification muting while locked!).
      */
     fun commitOrUpdatePlan(
         context: Context,
@@ -313,7 +342,8 @@ object BlockerEngine {
         durationDays: Int,
         activeDaysOfWeek: Set<Int>,
         rules: Map<String, Int>,
-        customBlockedDomains: Set<String>
+        customBlockedDomains: Set<String>,
+        mutedNotificationPackages: Set<String> = emptySet()
     ): Pair<Boolean, String> {
         var postAction = PostLockDpmAction()
         val result: Pair<Boolean, String> = synchronized(lock) {
@@ -330,6 +360,10 @@ object BlockerEngine {
             val sanitizedDomains = customBlockedDomains
                 .map { SocialCatalog.normalizeHost(it) }
                 .filter { it.isNotEmpty() && it.contains('.') }
+                .toSet()
+            val sanitizedMutedNotifs = mutedNotificationPackages
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !SocialCatalog.isEssentialPackage(it) }
                 .toSet()
             val sanitizedDays = if (activeDaysOfWeek.isEmpty()) setOf(1, 2, 3, 4, 5, 6, 7) else activeDaysOfWeek
 
@@ -361,6 +395,14 @@ object BlockerEngine {
                 if (!sanitizedDomains.containsAll(existing.customBlockedDomains)) {
                     postAction = reconcileAction
                     return@synchronized Pair(false, "Cannot remove blocked websites while locked.")
+                }
+                if (!sanitizedMutedNotifs.containsAll(existing.mutedNotificationPackages)) {
+                    val unmuted = existing.mutedNotificationPackages.firstOrNull { it !in sanitizedMutedNotifs }
+                    postAction = reconcileAction
+                    return@synchronized Pair(
+                        false,
+                        "Cannot re-enable notifications for ${friendlyAppName(context, unmuted ?: "")} while locked."
+                    )
                 }
                 // Check all previously explicit rules are kept & never increased
                 for ((pkg, oldLimit) in existing.rules) {
@@ -402,7 +444,8 @@ object BlockerEngine {
                     remainingCommitmentMs = newRemainingMs,
                     activeDaysOfWeek = existing.activeDaysOfWeek + sanitizedDays,
                     rules = sanitizedRules,
-                    customBlockedDomains = existing.customBlockedDomains + sanitizedDomains
+                    customBlockedDomains = existing.customBlockedDomains + sanitizedDomains,
+                    mutedNotificationPackages = existing.mutedNotificationPackages + sanitizedMutedNotifs
                 )
                 writePlanLocked(prefs, tightened)
                 mirrorHiddenVaultLocked(context, prefs, readUsageMapLocked(prefs))
@@ -425,7 +468,8 @@ object BlockerEngine {
                 anchoredTzOffsetMs = anchoredTz,
                 activeDaysOfWeek = sanitizedDays,
                 rules = sanitizedRules,
-                customBlockedDomains = sanitizedDomains
+                customBlockedDomains = sanitizedDomains,
+                mutedNotificationPackages = sanitizedMutedNotifs
             )
             writePlanLocked(prefs, newPlan)
             if (lockPlan) {
@@ -619,9 +663,11 @@ object BlockerEngine {
             clearStudyPing = focusJustCompleted
         )
 
+        var justCompletedLockedPlan = false
         if (plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L && verifiedDeltaMs > 0L) {
             val newRemaining = (plan.remainingCommitmentMs - verifiedDeltaMs).coerceAtLeast(0L)
             updatedPlan = if (newRemaining == 0L) {
+                justCompletedLockedPlan = true
                 markPlanCompletedForXpLocked(prefs, plan)
                 plan.copy(isLocked = false, remainingCommitmentMs = 0L)
             } else {
@@ -640,12 +686,25 @@ object BlockerEngine {
 
         if (!tampered && candidateDayIndex > storedDayIndex && (currentTrustedUtc - storedDayStartUtc) >= DAY_MS) {
             val previousDayKey = dayIndexToKey(storedDayIndex)
-            evaluateDailyComplianceXpLocked(prefs, previousDayKey, updatedPlan)
+            val elapsedDays = (candidateDayIndex - storedDayIndex).toInt().coerceAtLeast(1)
+            evaluateDailyComplianceXpLocked(
+                prefs = prefs,
+                dayKey = previousDayKey,
+                plan = if (justCompletedLockedPlan) plan else updatedPlan,
+                elapsedDays = elapsedDays
+            )
             edit.putLong("logical_day_index", candidateDayIndex)
             edit.putLong("logical_day_start_utc_ms", candidateDayIndex * DAY_MS - tzOffset)
             edit.remove("usage_seconds_json")
             edit.putInt("tamper_events_today", 0)
             edit.putInt("blocked_attempts_today", 0)
+            edit.putInt("xp_gained_today", 0)
+            edit.putInt("xp_lost_today", 0)
+            edit.putInt("penalties_today", 0)
+            edit.putInt("focus_minutes_today", 0)
+            edit.putInt("strict_sessions_today", 0)
+            edit.remove("bonus_seconds_today_json")
+            edit.remove("coin_redemptions_today_json")
             edit.apply()
 
             if (updatedPlan != null && updatedPlan.isLocked) {
@@ -836,6 +895,18 @@ object BlockerEngine {
             if (existing != null && existing.strict) {
                 return existing
             }
+            if (existing != null && !existing.strict && existing.targetDurationSeconds >= 300 && existing.remainingMs > 30_000L) {
+                val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
+                applyPenaltyLocked(
+                    prefs = prefs,
+                    eventKey = "penalty:quit_focus:${existing.sessionId}",
+                    amount = 65,
+                    label = "Abandoned Focus Session early",
+                    severity = "moderate",
+                    dayKey = dayKey,
+                    resetStreak = false
+                )
+            }
             val nowElapsed = SystemClock.elapsedRealtime()
             val sec = durationSeconds.coerceIn(30, 86_400)
             val durMs = sec * 1000L
@@ -867,8 +938,25 @@ object BlockerEngine {
             if (active.strict) {
                 return@synchronized Pair(false, "Strict Focus Session cannot be ended early.")
             }
+            val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
+            var deducted = 0
+            if (active.targetDurationSeconds >= 300 && active.remainingMs > 30_000L) {
+                deducted = applyPenaltyLocked(
+                    prefs = prefs,
+                    eventKey = "penalty:quit_focus:${active.sessionId}",
+                    amount = 65,
+                    label = "Quit Focus Session early",
+                    severity = "moderate",
+                    dayKey = dayKey,
+                    resetStreak = false
+                )
+            }
             clearFocusSessionLocked(prefs)
-            Pair(true, "Focus session ended early (XP forfeited).")
+            if (deducted > 0) {
+                Pair(true, "Focus session ended early (−$deducted XP Broken Focus penalty).")
+            } else {
+                Pair(true, "Focus session ended early (XP forfeited).")
+            }
         }
         if (res.first) {
             StudentAlarmEngine.clearStudyPingSchedule(context)
@@ -904,6 +992,7 @@ object BlockerEngine {
         val storedBoot = prefs.getInt("focus_session_boot_count", -1)
         val storedRemaining = prefs.getLong("focus_session_remaining_ms", 0L)
         val targetSec = prefs.getInt("focus_session_target_sec", 0)
+        val strict = prefs.getBoolean("focus_session_strict", true)
         val nowElapsed = SystemClock.elapsedRealtime()
 
         val newRemaining = if (storedBoot == currentBoot) {
@@ -913,8 +1002,8 @@ object BlockerEngine {
         }
 
         if (newRemaining <= 0L) {
-            if (targetSec >= 600) {
-                awardFocusSessionXpLocked(prefs, id, targetSec / 60)
+            if (targetSec >= 300) {
+                awardFocusSessionXpLocked(prefs, id, targetSec / 60, strict)
             }
             clearFocusSessionLocked(prefs)
             return true
@@ -950,8 +1039,8 @@ object BlockerEngine {
         }
 
         if (remainingMs <= 0L) {
-            if (targetSec >= 600) {
-                awardFocusSessionXpLocked(prefs, id, targetSec / 60)
+            if (targetSec >= 300) {
+                awardFocusSessionXpLocked(prefs, id, targetSec / 60, strict)
                 prefs.edit().putBoolean("focus_just_completed", true).apply()
             }
             clearFocusSessionLocked(prefs)
@@ -1210,8 +1299,10 @@ object BlockerEngine {
             }
 
             if (plan != null && plan.isLocked && plan.remainingCommitmentMs > 0L) {
-                val effectiveLimit = resolveDailyLimitSecondsLocked(context, plan, packageName)
-                if (effectiveLimit != null) {
+                val baseLimit = resolveDailyLimitSecondsLocked(context, plan, packageName)
+                if (baseLimit != null) {
+                    val bonusMap = readBonusSecondsMapLocked(prefs)
+                    val effectiveLimit = if (baseLimit > 0) baseLimit + groupBonusSecondsLocked(bonusMap, packageName) else 0
                     val usedNow = groupUsedLocked(usage, packageName)
                     if (effectiveLimit == 0 || usedNow >= effectiveLimit) {
                         suspendPkg = true
@@ -1239,18 +1330,20 @@ object BlockerEngine {
             if (!isTodayInPlanScheduleLocked(prefs, plan)) return@synchronized reconcileAction
 
             val usage = readUsageMapLocked(prefs)
+            val bonusMap = readBonusSecondsMapLocked(prefs)
             var changed = false
             val newlyExhaustedPackages = mutableSetOf<String>()
 
             for (pkg in visiblePackages) {
                 val limit = resolveDailyLimitSecondsLocked(context, plan, pkg)
                 if (limit != null && limit > 0) {
+                    val effectiveLimit = limit + groupBonusSecondsLocked(bonusMap, pkg)
                     val prevGroup = groupUsedLocked(usage, pkg)
                     val nextPkg = (usage[pkg] ?: 0) + deltaSeconds
                     usage[pkg] = nextPkg
                     changed = true
                     val nextGroup = groupUsedLocked(usage, pkg)
-                    if (prevGroup < limit && nextGroup >= limit) {
+                    if (prevGroup < effectiveLimit && nextGroup >= effectiveLimit) {
                         val entry = SocialCatalog.entryForPackage(pkg)
                         if (entry != null) {
                             newlyExhaustedPackages.addAll(entry.packages)
@@ -1385,6 +1478,21 @@ object BlockerEngine {
             val prefs = getPrefs(context)
             val plan = readPlanLocked(prefs) ?: return null
             return resolveDailyLimitSecondsLocked(context, plan, packageName)
+        }
+    }
+
+    /**
+     * Effective daily allowance including any Gold Coin +1m bonus redemptions for today.
+     * Always returns 0 for fully blocked apps (`base == 0`), never unlocking 0m blocked apps.
+     */
+    fun resolveEffectiveDailyLimitSeconds(context: Context, packageName: String): Int? {
+        synchronized(lock) {
+            val prefs = getPrefs(context)
+            val plan = readPlanLocked(prefs) ?: return null
+            val base = resolveDailyLimitSecondsLocked(context, plan, packageName) ?: return null
+            if (base == 0) return 0
+            val bonusMap = readBonusSecondsMapLocked(prefs)
+            return base + groupBonusSecondsLocked(bonusMap, packageName)
         }
     }
 
@@ -1536,8 +1644,12 @@ object BlockerEngine {
                 )
             }
 
-            if (groupUsedSec >= limitSec) {
-                val limitMins = max(1, (limitSec + 59) / 60)
+            val bonusMap = readBonusSecondsMapLocked(prefs)
+            val bonusSec = groupBonusSecondsLocked(bonusMap, packageName)
+            val effectiveLimitSec = limitSec + bonusSec
+
+            if (groupUsedSec >= effectiveLimitSec) {
+                val limitMins = max(1, (effectiveLimitSec + 59) / 60)
                 return@synchronized Pair(
                     BlockDecision(
                         blocked = true,
@@ -1545,17 +1657,233 @@ object BlockerEngine {
                         displayTitle = "$appLabel time is up",
                         detailMessage = "You used your $limitMins min daily allowance. It resets tomorrow at midnight.",
                         usedSecondsToday = groupUsedSec,
-                        limitSecondsToday = limitSec
+                        limitSecondsToday = effectiveLimitSec
                     ),
                     action
                 )
             }
 
-            Pair(BlockDecision(false, "", "", "", groupUsedSec, limitSec), action)
+            Pair(BlockDecision(false, "", "", "", groupUsedSec, effectiveLimitSec), action)
         }
 
         dispatchPostLockDpm(context, postAction)
         return decision
+    }
+
+    /**
+     * Authoritative notification filter:
+     * - If an app is explicitly in `plan.mutedNotificationPackages` (one-way locked off), ALWAYS block its notifications.
+     * - If an app is explicitly in `plan.rules` and NOT muted, allow its notifications unless Strict Focus Session or Bedtime Lock is active.
+     * - For unlisted social apps (blocked by `blockAllSocial`), silence notifications whenever the app is blocked.
+     */
+    fun shouldBlockNotification(context: Context, packageName: String): Boolean {
+        if (SocialCatalog.isEssentialPackage(packageName)) return false
+        val (isMutedExplicitly, postAction) = synchronized(lock) {
+            val prefs = getPrefs(context)
+            val action = reconcileTimeAndRolloverLocked(context, prefs)
+            val plan = readPlanLocked(prefs)
+            val mutedResult = if (plan == null || !isTodayInPlanScheduleLocked(prefs, plan)) {
+                null
+            } else {
+                val entry = SocialCatalog.entryForPackage(packageName)
+                val mutedMatch = packageName in plan.mutedNotificationPackages ||
+                    (entry != null && entry.packages.any { it in plan.mutedNotificationPackages })
+                if (mutedMatch) {
+                    true
+                } else {
+                    val explicitRuleMatch = packageName in plan.rules ||
+                        (entry != null && entry.packages.any { it in plan.rules })
+                    if (explicitRuleMatch) false else null
+                }
+            }
+            Pair(mutedResult, action)
+        }
+        dispatchPostLockDpm(context, postAction)
+        if (isMutedExplicitly == true) return true
+        val decision = evaluatePackageBlock(context, packageName)
+        if (isMutedExplicitly == false) {
+            // User explicitly chose "Allow notifications" for this planned app:
+            // keep notifications allowed during normal plan hours; only silence during Focus Session or Bedtime.
+            return decision.blocked && (decision.reason == "focus_session" || decision.reason == "bedtime_lock")
+        }
+        return decision.blocked
+    }
+
+    // ─── Scarce Gold Coins Economy (3 Gold Coins = +1 Extra Minute) ────
+
+    private const val COINS_PER_EXTRA_MINUTE = 3
+    private const val EXTRA_MINUTE_SECONDS = 60
+    private const val MAX_COIN_REDEMPTIONS_PER_APP_PER_DAY = 5
+
+    private fun canonicalCoinGroupKey(packageName: String): String {
+        val entry = SocialCatalog.entryForPackage(packageName)
+        return entry?.groupId ?: packageName
+    }
+
+    private fun readIntMapLocked(prefs: SharedPreferences, key: String): MutableMap<String, Int> {
+        val raw = prefs.getString(key, null) ?: return mutableMapOf()
+        val result = mutableMapOf<String, Int>()
+        try {
+            val obj = JSONObject(raw)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                result[k] = obj.optInt(k, 0).coerceAtLeast(0)
+            }
+        } catch (_: Exception) {
+        }
+        return result
+    }
+
+    private fun writeIntMapLocked(prefs: SharedPreferences, key: String, map: Map<String, Int>) {
+        val obj = JSONObject()
+        map.forEach { (k, v) -> obj.put(k, v) }
+        prefs.edit().putString(key, obj.toString()).apply()
+    }
+
+    private fun readBonusSecondsMapLocked(prefs: SharedPreferences): MutableMap<String, Int> =
+        readIntMapLocked(prefs, "bonus_seconds_today_json")
+
+    private fun groupBonusSecondsLocked(bonusMap: Map<String, Int>, packageName: String): Int {
+        val key = canonicalCoinGroupKey(packageName)
+        return bonusMap[key] ?: bonusMap[packageName] ?: 0
+    }
+
+    fun canRedeemExtraMinute(context: Context, packageName: String): CoinRedeemEligibility {
+        if (SocialCatalog.isEssentialPackage(packageName)) {
+            return CoinRedeemEligibility(false, 0, 0, "Essential app")
+        }
+        synchronized(lock) {
+            val prefs = getPrefs(context)
+            val goldCoins = prefs.getInt("gold_coins", 0).coerceAtLeast(0)
+            val plan = readPlanLocked(prefs)
+            if (plan == null || !isTodayInPlanScheduleLocked(prefs, plan)) {
+                return CoinRedeemEligibility(false, goldCoins, 0, "No active plan")
+            }
+            if (prefs.getBoolean("clock_tampered", false) && plan.isLocked) {
+                return CoinRedeemEligibility(false, goldCoins, 0, "Restore automatic time first")
+            }
+            if (getActiveFocusSessionLocked(context, prefs) != null) {
+                return CoinRedeemEligibility(false, goldCoins, 0, "Disabled during Focus Session")
+            }
+            val trustedUtc = getTrustedUtcMsLocked(context, prefs)
+            val tzOffset = plan.anchoredTzOffsetMs
+            val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", (trustedUtc + tzOffset) / DAY_MS))
+            if (StudentAlarmEngine.isBedtimeActiveAt(context, trustedUtc, tzOffset) ||
+                StudentAlarmEngine.isMorningLockActiveForDay(context, dayKey)
+            ) {
+                return CoinRedeemEligibility(false, goldCoins, 0, "Disabled during sleep or morning lock")
+            }
+
+            val baseLimitSec = resolveDailyLimitSecondsLocked(context, plan, packageName)
+            if (baseLimitSec == null || baseLimitSec <= 0) {
+                return CoinRedeemEligibility(false, goldCoins, 0, "Only timed apps (not fully blocked apps) can use Gold Coins")
+            }
+
+            val bonusMap = readBonusSecondsMapLocked(prefs)
+            val effectiveLimitSec = baseLimitSec + groupBonusSecondsLocked(bonusMap, packageName)
+            val usage = readUsageMapLocked(prefs)
+            val groupUsedSec = groupUsedLocked(usage, packageName)
+            val redemptionsMap = readIntMapLocked(prefs, "coin_redemptions_today_json")
+            val groupKey = canonicalCoinGroupKey(packageName)
+            val usedRedemptions = redemptionsMap[groupKey] ?: 0
+            val remainingRedemptions = (MAX_COIN_REDEMPTIONS_PER_APP_PER_DAY - usedRedemptions).coerceAtLeast(0)
+
+            if (groupUsedSec < effectiveLimitSec) {
+                return CoinRedeemEligibility(false, goldCoins, remainingRedemptions, "App still has daily time left")
+            }
+            if (remainingRedemptions <= 0) {
+                return CoinRedeemEligibility(false, goldCoins, 0, "Max 5 bonus minutes reached for this app today")
+            }
+            if (goldCoins < COINS_PER_EXTRA_MINUTE) {
+                return CoinRedeemEligibility(false, goldCoins, remainingRedemptions, "Need $COINS_PER_EXTRA_MINUTE Gold Coins (you have $goldCoins)")
+            }
+            return CoinRedeemEligibility(true, goldCoins, remainingRedemptions, "Ready")
+        }
+    }
+
+    fun redeemGoldCoinsForExtraMinute(context: Context, packageName: String): Pair<Boolean, String> {
+        if (SocialCatalog.isEssentialPackage(packageName)) {
+            return Pair(false, "Cannot redeem for system apps.")
+        }
+        val (result, postAction) = synchronized(lock) {
+            val prefs = getPrefs(context)
+            val reconcileAction = reconcileTimeAndRolloverLocked(context, prefs)
+            val plan = readPlanLocked(prefs)
+            if (plan == null || !isTodayInPlanScheduleLocked(prefs, plan)) {
+                return@synchronized Pair(Pair(false, "No active plan today."), reconcileAction)
+            }
+            if (prefs.getBoolean("clock_tampered", false) && plan.isLocked) {
+                return@synchronized Pair(Pair(false, "Restore automatic date & time first."), reconcileAction)
+            }
+            if (getActiveFocusSessionLocked(context, prefs) != null) {
+                return@synchronized Pair(Pair(false, "Gold Coins cannot be spent during an active Focus Session."), reconcileAction)
+            }
+            val trustedUtc = getTrustedUtcMsLocked(context, prefs)
+            val tzOffset = plan.anchoredTzOffsetMs
+            val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", (trustedUtc + tzOffset) / DAY_MS))
+            if (StudentAlarmEngine.isBedtimeActiveAt(context, trustedUtc, tzOffset) ||
+                StudentAlarmEngine.isMorningLockActiveForDay(context, dayKey)
+            ) {
+                return@synchronized Pair(Pair(false, "Gold Coins cannot be spent during Bedtime or Morning Lock."), reconcileAction)
+            }
+
+            val baseLimitSec = resolveDailyLimitSecondsLocked(context, plan, packageName)
+            if (baseLimitSec == null || baseLimitSec <= 0) {
+                return@synchronized Pair(Pair(false, "Gold Coins only add time to apps with a daily allowance—not fully blocked apps."), reconcileAction)
+            }
+
+            val bonusMap = readBonusSecondsMapLocked(prefs)
+            val groupKey = canonicalCoinGroupKey(packageName)
+            val currentBonus = bonusMap[groupKey] ?: 0
+            val effectiveLimitSec = baseLimitSec + currentBonus
+            val usage = readUsageMapLocked(prefs)
+            val groupUsedSec = groupUsedLocked(usage, packageName)
+            if (groupUsedSec < effectiveLimitSec) {
+                return@synchronized Pair(Pair(false, "This app still has daily time remaining."), reconcileAction)
+            }
+
+            val redemptionsMap = readIntMapLocked(prefs, "coin_redemptions_today_json")
+            val usedRedemptions = redemptionsMap[groupKey] ?: 0
+            if (usedRedemptions >= MAX_COIN_REDEMPTIONS_PER_APP_PER_DAY) {
+                return@synchronized Pair(Pair(false, "Daily limit reached: max 5 Gold Coin minutes per app today."), reconcileAction)
+            }
+
+            val coins = prefs.getInt("gold_coins", 0).coerceAtLeast(0)
+            if (coins < COINS_PER_EXTRA_MINUTE) {
+                return@synchronized Pair(Pair(false, "You need $COINS_PER_EXTRA_MINUTE Gold Coins for +1 extra minute (balance: $coins)."), reconcileAction)
+            }
+
+            // Deduct 3 Gold Coins & grant +60s for today (ensuring at least 60s above current usedSec!)
+            val neededBonus = (groupUsedSec - baseLimitSec) + EXTRA_MINUTE_SECONDS
+            bonusMap[groupKey] = max(currentBonus + EXTRA_MINUTE_SECONDS, neededBonus)
+            writeIntMapLocked(prefs, "bonus_seconds_today_json", bonusMap)
+
+            redemptionsMap[groupKey] = usedRedemptions + 1
+            writeIntMapLocked(prefs, "coin_redemptions_today_json", redemptionsMap)
+
+            val appName = friendlyAppName(context, packageName)
+            val nextCoins = coins - COINS_PER_EXTRA_MINUTE
+            prefs.edit()
+                .putInt("gold_coins", nextCoins)
+                .putInt("gold_coins_spent_total", prefs.getInt("gold_coins_spent_total", 0) + COINS_PER_EXTRA_MINUTE)
+                .apply()
+
+            appendCoinHistoryLocked(
+                prefs = prefs,
+                id = "coin_spend:$dayKey:$groupKey:${usedRedemptions + 1}",
+                amount = -COINS_PER_EXTRA_MINUTE,
+                label = "+1 extra min for $appName",
+                dayKey = dayKey
+            )
+
+            val pkgsToUnsuspend = mutableSetOf(packageName)
+            SocialCatalog.entryForPackage(packageName)?.packages?.let { pkgsToUnsuspend.addAll(it) }
+            val action = reconcileAction.copy(unsuspendPackages = pkgsToUnsuspend)
+            Pair(Pair(true, "+1 extra minute unlocked for $appName (−3 Gold Coins · $nextCoins left)."), action)
+        }
+        dispatchPostLockDpm(context, postAction)
+        return result
     }
 
     fun getActiveBlockedDomains(context: Context): Set<String> {
@@ -1643,7 +1971,26 @@ object BlockerEngine {
         }
     }
 
-    // ─── Telemetry, Tamper Log & Native Anti-Cheat XP Ledger ───────────
+    // ─── Telemetry, Tamper Log & Native Competitive XP / Penalty Engine ──
+
+    /**
+     * Exact shared level curve (matches TypeScript `computeLevelFromXp` bit-for-bit):
+     * Level 1 = 0 XP, Level 2 = 220 XP, Level 3 = 519 XP, Level 4 = 905 XP, Level 5 = 1,386 XP...
+     * Step(L) = 220 + (L - 1) * 75 + (L - 1)^2 * 4 (Levels 1..50).
+     */
+    fun computeLevelForXp(totalXp: Int): Int {
+        val safeXp = totalXp.coerceAtLeast(0)
+        var level = 1
+        var threshold = 0
+        while (level < 50) {
+            val idx = level - 1
+            val step = 220 + idx * 75 + idx * idx * 4
+            if (safeXp < threshold + step) break
+            threshold += step
+            level++
+        }
+        return level
+    }
 
     fun recordBlockedAttempt(context: Context, target: String) {
         synchronized(lock) {
@@ -1655,6 +2002,85 @@ object BlockerEngine {
                 .putInt("blocked_attempts_total", total)
                 .putString("last_blocked_target", target)
                 .apply()
+
+            // Tier 1 Penalty — Impulse Slip:
+            // First 2 blocked opens per day are free warnings; starting on #3 (3, 5, 7, ...)
+            // with a 2-minute cooldown, chip -20 XP so repeatedly hammering blocked apps costs rank.
+            if (today >= 3 && today % 2 == 1) {
+                val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
+                applyPenaltyLocked(
+                    prefs = prefs,
+                    eventKey = "penalty:impulse:$dayKey:$today",
+                    amount = 20,
+                    label = "Impulse slip (blocked attempt #$today)",
+                    severity = "minor",
+                    dayKey = dayKey,
+                    resetStreak = false,
+                    cooldownKey = "impulse_slip",
+                    cooldownMs = 120_000L
+                )
+            }
+        }
+    }
+
+    fun recordMissedStudyPingPenalty(context: Context, alarmId: String): Int {
+        val safeId = alarmId.trim().take(64).ifEmpty { "unknown" }
+        synchronized(lock) {
+            val prefs = getPrefs(context)
+            val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
+            return applyPenaltyLocked(
+                prefs = prefs,
+                eventKey = "penalty:missed_ping:$safeId",
+                amount = 75,
+                label = "Missed Study Stay-Awake check-in",
+                severity = "moderate",
+                dayKey = dayKey,
+                resetStreak = false
+            )
+        }
+    }
+
+    fun recordAlarmSnoozePenalty(context: Context, alarmInstanceKey: String, kind: String): Int {
+        val safeId = alarmInstanceKey.trim().take(80).ifEmpty { "unknown" }
+        synchronized(lock) {
+            val prefs = getPrefs(context)
+            val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
+            val label = if (kind == "study_ping") {
+                "Ignored study check-in alarm for 5 min (auto-snoozed)"
+            } else {
+                "Ignored wake-up alarm for 5 min (auto-snoozed)"
+            }
+            return applyPenaltyLocked(
+                prefs = prefs,
+                eventKey = "penalty:alarm_snooze:$safeId",
+                amount = 75,
+                label = label,
+                severity = "moderate",
+                dayKey = dayKey,
+                resetStreak = false
+            )
+        }
+    }
+
+    fun recordAlarmAbandonedPenalty(context: Context, alarmInstanceKey: String, kind: String): Int {
+        val safeId = alarmInstanceKey.trim().take(80).ifEmpty { "unknown" }
+        synchronized(lock) {
+            val prefs = getPrefs(context)
+            val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
+            val label = if (kind == "study_ping") {
+                "Abandoned study check-in alarm (auto-stopped after 30m snooze)"
+            } else {
+                "Abandoned wake-up alarm (auto-stopped after 30m snooze)"
+            }
+            return applyPenaltyLocked(
+                prefs = prefs,
+                eventKey = "penalty:alarm_abandoned:$safeId",
+                amount = 200,
+                label = label,
+                severity = "severe",
+                dayKey = dayKey,
+                resetStreak = true
+            )
         }
     }
 
@@ -1673,18 +2099,111 @@ object BlockerEngine {
             .putString("last_tamper_type", type)
             .putString("last_tamper_detail", detail)
             .apply()
+
+        // Tier 4 Penalty — Critical Tamper Violation (chips heavy XP + resets clean streak + docks 1 Gold Coin)
+        val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
+        val (penaltyAmt, label, cooldownMs) = when (type) {
+            "clock_or_timezone_tamper", "reboot_clock_tamper" ->
+                Triple(350, "Clock or timezone tamper violation", 30 * 60_000L)
+            "reinstall_bypass_attempt" ->
+                Triple(300, "Uninstall & reinstall bypass attempt", 5 * 60_000L)
+            else ->
+                Triple(220, "Protection settings tamper attempt", 10 * 60_000L)
+        }
+        applyPenaltyLocked(
+            prefs = prefs,
+            eventKey = "penalty:tamper:$dayKey:$type:$total",
+            amount = penaltyAmt,
+            label = label,
+            severity = "critical",
+            dayKey = dayKey,
+            resetStreak = true,
+            cooldownKey = "tamper_$type",
+            cooldownMs = cooldownMs
+        )
+
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val coinCdKey = "penalty_cd_coin_tamper_$type"
+        val lastCoinCd = prefs.getLong(coinCdKey, 0L)
+        val coinCooldownOk = lastCoinCd <= 0L || nowElapsed < lastCoinCd || (nowElapsed - lastCoinCd) >= cooldownMs
+        if (coinCooldownOk) {
+            val coins = prefs.getInt("gold_coins", 0).coerceAtLeast(0)
+            if (coins > 0) {
+                prefs.edit()
+                    .putInt("gold_coins", coins - 1)
+                    .putLong(coinCdKey, nowElapsed)
+                    .apply()
+                appendCoinHistoryLocked(
+                    prefs = prefs,
+                    id = "coin_tamper:$dayKey:$type:$total",
+                    amount = -1,
+                    label = "Tamper violation coin confiscation",
+                    dayKey = dayKey
+                )
+            }
+        }
     }
 
     private fun hasRealPlan(plan: CommitmentPlan?): Boolean {
-        return plan != null && (plan.blockAllSocial || plan.rules.isNotEmpty())
+        return plan != null &&
+            plan.isLocked &&
+            plan.remainingCommitmentMs > 0L &&
+            (plan.blockAllSocial || plan.rules.isNotEmpty() || plan.customBlockedDomains.isNotEmpty())
     }
 
-    private fun evaluateDailyComplianceXpLocked(prefs: SharedPreferences, dayKey: String, plan: CommitmentPlan?) {
-        if (!hasRealPlan(plan)) return
+    private fun evaluateDailyComplianceXpLocked(
+        prefs: SharedPreferences,
+        dayKey: String,
+        plan: CommitmentPlan?,
+        elapsedDays: Int = 1
+    ) {
         if (prefs.getBoolean("clock_tampered", false)) return
         val tamperToday = prefs.getInt("tamper_events_today", 0)
+        val currentXp = prefs.getInt("total_xp", 0).coerceAtLeast(0)
+
         if (tamperToday > 0) {
+            // Critical tamper penalty was already applied live; forfeit daily bonus & reset streak
             prefs.edit().putInt("clean_streak_days", 0).apply()
+            return
+        }
+
+        if (!hasRealPlan(plan)) {
+            // Tier 3 Penalty — Discipline Decay for unguarded days once user has started leveling
+            if (currentXp <= 0) return
+            val lvl = computeLevelForXp(currentXp)
+            val dailyDecay = (100 + lvl * 4).coerceIn(120, 240)
+            val freezeTokens = prefs.getInt("streak_freeze_tokens", 0)
+            val streak = prefs.getInt("clean_streak_days", 0)
+
+            if (elapsedDays == 1 && freezeTokens > 0 && streak > 0) {
+                prefs.edit().putInt("streak_freeze_tokens", freezeTokens - 1).apply()
+                applyPenaltyLocked(
+                    prefs = prefs,
+                    eventKey = "penalty:decay_shielded:$dayKey",
+                    amount = dailyDecay / 2,
+                    label = "Unguarded day (Freeze Shield saved streak, 50% decay)",
+                    severity = "severe",
+                    dayKey = dayKey,
+                    resetStreak = false
+                )
+            } else {
+                val daysToPenalize = elapsedDays.coerceIn(1, 3)
+                val totalDecay = (dailyDecay * daysToPenalize).coerceAtMost(540)
+                val label = if (daysToPenalize > 1) {
+                    "Discipline decay ($daysToPenalize unguarded days)"
+                } else {
+                    "Discipline decay (no active plan kept)"
+                }
+                applyPenaltyLocked(
+                    prefs = prefs,
+                    eventKey = "penalty:decay:$dayKey",
+                    amount = totalDecay,
+                    label = label,
+                    severity = "severe",
+                    dayKey = dayKey,
+                    resetStreak = true
+                )
+            }
             return
         }
 
@@ -1693,7 +2212,8 @@ object BlockerEngine {
 
         val streak = prefs.getInt("clean_streak_days", 0) + 1
         val bestStreak = max(prefs.getInt("best_streak_days", 0), streak)
-        val multiplier = (1.0 + (streak - 1) * 0.1).coerceAtMost(2.0)
+        // Streak multiplier scales +0.1x per clean day up to 2.5x (at 16+ days)!
+        val multiplier = (1.0 + (streak - 1) * 0.1).coerceAtMost(2.5)
         val awarded = (100.0 * multiplier).toInt()
 
         prefs.edit()
@@ -1712,8 +2232,33 @@ object BlockerEngine {
         if (streak > 0 && streak % 7 == 0) {
             val tokens = (prefs.getInt("streak_freeze_tokens", 0) + 1).coerceAtMost(3)
             prefs.edit().putInt("streak_freeze_tokens", tokens).apply()
-            val bonus = if (streak == 7) 300 else if (streak == 14) 600 else 400
-            appendXpEventLocked(prefs, "milestone:streak$streak:$dayKey", bonus, "$streak-day clean streak milestone (+1 Freeze Shield)", dayKey)
+            val bonus = when (streak) {
+                7 -> 300
+                14 -> 600
+                else -> 450
+            }
+            appendXpEventLocked(
+                prefs,
+                "milestone:streak$streak:$dayKey",
+                bonus,
+                "$streak-day clean streak milestone (+1 Freeze Shield)",
+                dayKey
+            )
+            awardGoldCoinsLocked(
+                prefs = prefs,
+                eventKey = "coin:streak7:$streak:$dayKey",
+                amount = 2,
+                label = "$streak-day clean streak milestone",
+                dayKey = dayKey
+            )
+        } else if (streak > 0 && streak % 3 == 0) {
+            awardGoldCoinsLocked(
+                prefs = prefs,
+                eventKey = "coin:streak3:$streak:$dayKey",
+                amount = 1,
+                label = "$streak-day clean streak reward",
+                dayKey = dayKey
+            )
         }
     }
 
@@ -1723,20 +2268,100 @@ object BlockerEngine {
         val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
         val bonus = if (plan.durationDays >= 30) 2000 else plan.durationDays * 50
         appendXpEventLocked(prefs, key, bonus, "${plan.durationDays}-day strict plan completed", dayKey)
+
+        if (plan.durationDays >= 30) {
+            awardGoldCoinsLocked(prefs, "coin:plan:${plan.planId}", 5, "${plan.durationDays}-day strict plan completed", dayKey)
+        } else if (plan.durationDays >= 14) {
+            awardGoldCoinsLocked(prefs, "coin:plan:${plan.planId}", 3, "${plan.durationDays}-day strict plan completed", dayKey)
+        }
     }
 
-    private fun awardFocusSessionXpLocked(prefs: SharedPreferences, sessionId: String, minutes: Int) {
+    private fun awardFocusSessionXpLocked(
+        prefs: SharedPreferences,
+        sessionId: String,
+        minutes: Int,
+        strict: Boolean = true
+    ) {
         if (prefs.getBoolean("clock_tampered", false)) return
-        if (minutes < 1) return
+        if (minutes < 5) return
+        val eventKey = "focus:$sessionId"
+        if (isXpEventAwardedLocked(prefs, eventKey)) return
         val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
         val capKey = "focus_xp_day_$dayKey"
         val usedToday = prefs.getInt(capKey, 0)
-        val rawXp = if (minutes >= 10) 25 + minutes else 10 + minutes
-        val grant = rawXp.coerceAtMost((350 - usedToday).coerceAtLeast(0))
+        val baseXp = 20 + minutes * 2
+        val rawXp = if (strict) (baseXp * 135) / 100 else baseXp
+        val grant = rawXp.coerceAtMost((450 - usedToday).coerceAtLeast(0))
+
+        // Track focus minutes & strict completions once per session even if daily XP cap is reached
+        val nextFocusMins = prefs.getInt("focus_minutes_today", 0) + minutes
+        val nextStrictToday = prefs.getInt("strict_sessions_today", 0) + (if (strict) 1 else 0)
+        val nextStrictTotal = prefs.getInt("strict_sessions_total", 0) + (if (strict) 1 else 0)
+        prefs.edit()
+            .putInt("focus_minutes_today", nextFocusMins)
+            .putInt("strict_sessions_today", nextStrictToday)
+            .putInt("strict_sessions_total", nextStrictTotal)
+            .apply()
+
+        // Scarce Gold Coin: completing a 45+ min Strict Focus session earns +1 Gold Coin (max 1/day!)
+        if (strict && minutes >= 45) {
+            awardGoldCoinsLocked(
+                prefs = prefs,
+                eventKey = "coin:strict_focus_day:$dayKey",
+                amount = 1,
+                label = "45m+ Strict Focus session completed",
+                dayKey = dayKey
+            )
+        }
+
         if (grant <= 0) return
-        if (appendXpEventLocked(prefs, "focus:$sessionId", grant, "Focus session ($minutes min)", dayKey)) {
+        val label = if (strict) {
+            "Strict Focus session (${minutes}m · +35% bonus)"
+        } else {
+            "Focus session (${minutes}m)"
+        }
+        if (appendXpEventLocked(prefs, eventKey, grant, label, dayKey)) {
             prefs.edit().putInt(capKey, usedToday + grant).apply()
         }
+    }
+
+    fun awardMissionXp(
+        context: Context,
+        missionType: String,
+        missionId: String,
+        label: String,
+        amount: Int
+    ): Int {
+        val safeType = missionType.trim().take(24)
+        val safeId = missionId.trim().take(64)
+        val safeLabel = label.trim().take(80).ifEmpty { "Mission completed" }
+        val boundedAmt = amount.coerceIn(10, 100)
+        if (safeType.isEmpty() || safeId.isEmpty()) return 0
+
+        val (awarded, postAction) = synchronized(lock) {
+            val prefs = getPrefs(context)
+            val action = reconcileTimeAndRolloverLocked(context, prefs)
+            if (prefs.getBoolean("clock_tampered", false)) return@synchronized Pair(0, action)
+            val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
+            val eventKey = "mission:$dayKey:$safeType:$safeId"
+            if (isXpEventAwardedLocked(prefs, eventKey)) return@synchronized Pair(0, action)
+
+            val dailyCap = if (safeType == "wake_alarm") 65 else 80
+            val capKey = "mission_xp_${safeType}_$dayKey"
+            val usedToday = prefs.getInt(capKey, 0)
+            val grant = boundedAmt.coerceAtMost((dailyCap - usedToday).coerceAtLeast(0))
+            if (grant <= 0) return@synchronized Pair(0, action)
+
+            val ok = appendXpEventLocked(prefs, eventKey, grant, safeLabel, dayKey)
+            if (ok) {
+                prefs.edit().putInt(capKey, usedToday + grant).apply()
+                Pair(grant, action)
+            } else {
+                Pair(0, action)
+            }
+        }
+        dispatchPostLockDpm(context, postAction)
+        return awarded
     }
 
     fun awardHabitXp(context: Context, habitId: String, habitName: String): Int {
@@ -1754,7 +2379,7 @@ object BlockerEngine {
 
             val capKey = "habit_xp_day_$dayKey"
             val usedToday = prefs.getInt(capKey, 0)
-            val grant = 30.coerceAtMost((150 - usedToday).coerceAtLeast(0))
+            val grant = 25.coerceAtMost((100 - usedToday).coerceAtLeast(0))
             if (grant <= 0) return@synchronized Pair(0, action)
 
             val ok = appendXpEventLocked(prefs, eventKey, grant, "Habit completed: $safeName", dayKey)
@@ -1769,23 +2394,95 @@ object BlockerEngine {
         return awarded
     }
 
-    fun claimDailyQuestXp(context: Context, questId: String, label: String, amount: Int): Int {
+    private fun isShieldActiveForQuest(context: Context): Boolean {
+        return try {
+            val adminOk = FocusBloomDeviceAdmin.isAdminActive(context)
+            val overlayOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Settings.canDrawOverlays(context)
+            } else {
+                true
+            }
+            val accSetting = Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            )
+            val accOk = AppBlockerService.instance != null &&
+                accSetting != null &&
+                accSetting.contains(context.packageName) &&
+                accSetting.contains("AppBlockerService")
+            val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager
+            val usageMode = if (appOps == null) {
+                AppOpsManager.MODE_ERRORED
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                appOps.unsafeCheckOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    Process.myUid(),
+                    context.packageName
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                appOps.checkOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    Process.myUid(),
+                    context.packageName
+                )
+            }
+            val usageOk = usageMode == AppOpsManager.MODE_ALLOWED
+            adminOk && overlayOk && accOk && usageOk
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun claimDailyQuestXp(
+        context: Context,
+        questId: String,
+        label: String,
+        @Suppress("UNUSED_PARAMETER") amount: Int
+    ): Int {
         val safeId = questId.trim().take(48)
-        val safeLabel = label.trim().take(80).ifEmpty { "Daily quest" }
-        val boundedAmt = amount.coerceIn(10, 120)
-        if (safeId.isEmpty()) return 0
+        val (canonicalReward, defaultLabel) = when (safeId) {
+            "shield_active" -> 30 to "Fortress Active"
+            "focus_sprint" -> 65 to "First Focus Block"
+            "deep_study_45" -> 95 to "Deep Study Sprint (45m)"
+            "commitment_keeper" -> 70 to "Zero-Slip Commitment"
+            "habit_builder" -> 40 to "Check Off a Daily Habit"
+            else -> return 0
+        }
+        val safeLabel = label.trim().take(80).ifEmpty { defaultLabel }
+
+        // Perform Binder IPC shield check OUTSIDE engine lock to prevent stalls/re-entrancy.
+        if (safeId == "shield_active" && !isShieldActiveForQuest(context)) {
+            return 0
+        }
 
         val (awarded, postAction) = synchronized(lock) {
             val prefs = getPrefs(context)
             val action = reconcileTimeAndRolloverLocked(context, prefs)
             if (prefs.getBoolean("clock_tampered", false)) return@synchronized Pair(0, action)
             val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
+
+            // Authoritative native precondition check for each canonical quest
+            val plan = readPlanLocked(prefs)
+            val eligible = when (safeId) {
+                "shield_active" -> true // already verified natively above
+                "focus_sprint" -> prefs.getInt("focus_minutes_today", 0) >= 5
+                "deep_study_45" -> prefs.getInt("focus_minutes_today", 0) >= 45
+                "commitment_keeper" ->
+                    hasRealPlan(plan) &&
+                        prefs.getInt("penalties_today", 0) == 0 &&
+                        prefs.getInt("tamper_events_today", 0) == 0
+                "habit_builder" -> prefs.getInt("habit_xp_day_$dayKey", 0) > 0
+                else -> false
+            }
+            if (!eligible) return@synchronized Pair(0, action)
+
             val eventKey = "quest:$dayKey:$safeId"
             if (isXpEventAwardedLocked(prefs, eventKey)) return@synchronized Pair(0, action)
 
             val capKey = "quest_xp_day_$dayKey"
             val usedToday = prefs.getInt(capKey, 0)
-            val grant = boundedAmt.coerceAtMost((250 - usedToday).coerceAtLeast(0))
+            val grant = canonicalReward.coerceAtMost((320 - usedToday).coerceAtLeast(0))
             if (grant <= 0) return@synchronized Pair(0, action)
 
             val ok = appendXpEventLocked(prefs, eventKey, grant, "Quest claimed: $safeLabel", dayKey)
@@ -1797,7 +2494,23 @@ object BlockerEngine {
                     .putInt(capKey, usedToday + grant)
                     .putStringSet(claimedKey, set)
                     .apply()
-                Pair(grant, action)
+
+                var totalGranted = grant
+                // All-Clear Daily Sweep Jackpot: completing & claiming all 5 canonical quests grants +100 XP & +1 Gold Coin!
+                if (set.size >= 5) {
+                    val sweepKey = "quest_sweep:$dayKey"
+                    if (appendXpEventLocked(prefs, sweepKey, 100, "All-Clear Daily Sweep Bonus (5/5 quests)", dayKey)) {
+                        totalGranted += 100
+                    }
+                    awardGoldCoinsLocked(
+                        prefs = prefs,
+                        eventKey = "coin:quest_sweep:$dayKey",
+                        amount = 1,
+                        label = "All-Clear Daily Sweep (5/5 quests)",
+                        dayKey = dayKey
+                    )
+                }
+                Pair(totalGranted, action)
             } else {
                 Pair(0, action)
             }
@@ -1811,6 +2524,149 @@ object BlockerEngine {
         return awardedKeys.contains(eventKey)
     }
 
+    private fun awardGoldCoinsLocked(
+        prefs: SharedPreferences,
+        eventKey: String,
+        amount: Int,
+        label: String,
+        dayKey: String
+    ): Boolean {
+        if (amount <= 0) return false
+        val keys = (prefs.getStringSet("xp_awarded_keys", emptySet()) ?: emptySet()).toMutableSet()
+        if (keys.contains(eventKey)) return false
+        keys.add(eventKey)
+
+        val nextCoins = prefs.getInt("gold_coins", 0).coerceAtLeast(0) + amount
+        prefs.edit()
+            .putStringSet("xp_awarded_keys", keys)
+            .putInt("gold_coins", nextCoins)
+            .putInt("gold_coins_earned_total", prefs.getInt("gold_coins_earned_total", 0) + amount)
+            .apply()
+        appendCoinHistoryLocked(prefs, eventKey, amount, label, dayKey)
+        return true
+    }
+
+    private fun appendCoinHistoryLocked(
+        prefs: SharedPreferences,
+        id: String,
+        amount: Int,
+        label: String,
+        dayKey: String
+    ) {
+        val historyArr = try {
+            JSONArray(prefs.getString("coin_history_json", "[]") ?: "[]")
+        } catch (_: Exception) {
+            JSONArray()
+        }
+        val entry = JSONObject().apply {
+            put("id", id)
+            put("amount", amount)
+            put("label", label)
+            put("date", dayKey)
+            put("timestamp", System.currentTimeMillis())
+        }
+        val newArr = JSONArray()
+        newArr.put(entry)
+        val maxKeep = 49
+        for (i in 0 until minOf(historyArr.length(), maxKeep)) {
+            newArr.put(historyArr.get(i))
+        }
+        prefs.edit().putString("coin_history_json", newArr.toString()).apply()
+    }
+
+    private fun applyPenaltyLocked(
+        prefs: SharedPreferences,
+        eventKey: String,
+        amount: Int,
+        label: String,
+        severity: String,
+        dayKey: String,
+        resetStreak: Boolean = false,
+        cooldownKey: String? = null,
+        cooldownMs: Long = 0L
+    ): Int {
+        if (amount <= 0) return 0
+        val keys = (prefs.getStringSet("xp_awarded_keys", emptySet()) ?: emptySet()).toMutableSet()
+        if (keys.contains(eventKey)) return 0
+
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (cooldownKey != null && cooldownMs > 0L) {
+            val lastCd = prefs.getLong("penalty_cd_$cooldownKey", 0L)
+            if (lastCd > 0L && nowElapsed >= lastCd && (nowElapsed - lastCd) < cooldownMs) {
+                return 0
+            }
+        }
+
+        val prevXp = prefs.getInt("total_xp", 0).coerceAtLeast(0)
+        val prevStreak = prefs.getInt("clean_streak_days", 0)
+        val newXp = (prevXp - amount).coerceAtLeast(0)
+        val actualDeducted = prevXp - newXp
+
+        // Don't clutter ledger with -0 XP penalties if user is brand-new at 0 XP and has no streak to lose
+        if (actualDeducted <= 0 && (!resetStreak || prevStreak <= 0)) {
+            return 0
+        }
+
+        keys.add(eventKey)
+
+        val levelBefore = computeLevelForXp(prevXp)
+        val levelAfter = computeLevelForXp(newXp)
+        val peakXp = max(prefs.getInt("peak_xp", prevXp), prevXp)
+        val peakLevel = max(prefs.getInt("peak_level", levelBefore), levelBefore)
+
+        val finalLabel = if (levelAfter < levelBefore) {
+            "$label (Demoted Lv.$levelBefore → Lv.$levelAfter)"
+        } else {
+            label
+        }
+
+        val historyArr = try {
+            JSONArray(prefs.getString("xp_history_json", "[]") ?: "[]")
+        } catch (_: Exception) {
+            JSONArray()
+        }
+        val entry = JSONObject().apply {
+            put("id", eventKey)
+            put("amount", -actualDeducted)
+            put("label", finalLabel)
+            put("date", dayKey)
+            put("timestamp", System.currentTimeMillis())
+            put("category", "penalty")
+            put("severity", severity)
+        }
+        val newArr = JSONArray()
+        newArr.put(entry)
+        val maxKeep = 99
+        for (i in 0 until minOf(historyArr.length(), maxKeep)) {
+            newArr.put(historyArr.get(i))
+        }
+
+        val edit = prefs.edit()
+            .putStringSet("xp_awarded_keys", keys)
+            .putInt("total_xp", newXp)
+            .putInt("peak_xp", peakXp)
+            .putInt("peak_level", peakLevel)
+            .putInt("xp_lost_today", prefs.getInt("xp_lost_today", 0) + actualDeducted)
+            .putInt("xp_lost_total", prefs.getInt("xp_lost_total", 0) + actualDeducted)
+            .putInt("penalties_today", prefs.getInt("penalties_today", 0) + 1)
+            .putInt("penalties_total", prefs.getInt("penalties_total", 0) + 1)
+            .putString("xp_history_json", newArr.toString())
+
+        if (cooldownKey != null && cooldownMs > 0L) {
+            edit.putLong("penalty_cd_$cooldownKey", nowElapsed)
+        }
+        if (resetStreak) {
+            edit.putInt("clean_streak_days", 0)
+        }
+        if (levelAfter < levelBefore) {
+            edit.putInt("last_demotion_from_level", levelBefore)
+            edit.putInt("last_demotion_to_level", levelAfter)
+            edit.putLong("last_demotion_at_ms", System.currentTimeMillis())
+        }
+        edit.apply()
+        return actualDeducted
+    }
+
     private fun appendXpEventLocked(
         prefs: SharedPreferences,
         eventKey: String,
@@ -1818,11 +2674,18 @@ object BlockerEngine {
         label: String,
         dayKey: String
     ): Boolean {
+        if (amount <= 0) return false
         val keys = (prefs.getStringSet("xp_awarded_keys", emptySet()) ?: emptySet()).toMutableSet()
         if (keys.contains(eventKey)) return false
         keys.add(eventKey)
 
-        val totalXp = prefs.getInt("total_xp", 0) + amount
+        val prevXp = prefs.getInt("total_xp", 0).coerceAtLeast(0)
+        val totalXp = prevXp + amount
+        val prevLevel = computeLevelForXp(prevXp)
+        val newLevel = computeLevelForXp(totalXp)
+        val peakXp = max(prefs.getInt("peak_xp", prevXp), totalXp)
+        val peakLevel = max(prefs.getInt("peak_level", prevLevel), newLevel)
+
         val historyArr = try {
             JSONArray(prefs.getString("xp_history_json", "[]") ?: "[]")
         } catch (_: Exception) {
@@ -1834,6 +2697,8 @@ object BlockerEngine {
             put("label", label)
             put("date", dayKey)
             put("timestamp", System.currentTimeMillis())
+            put("category", "reward")
+            put("severity", "reward")
         }
         val newArr = JSONArray()
         newArr.put(entry)
@@ -1842,11 +2707,37 @@ object BlockerEngine {
             newArr.put(historyArr.get(i))
         }
 
-        prefs.edit()
+        val edit = prefs.edit()
             .putStringSet("xp_awarded_keys", keys)
             .putInt("total_xp", totalXp)
+            .putInt("peak_xp", peakXp)
+            .putInt("peak_level", peakLevel)
+            .putInt("xp_gained_today", prefs.getInt("xp_gained_today", 0) + amount)
             .putString("xp_history_json", newArr.toString())
-            .apply()
+
+        // Detect Comeback! If the user reclaimed a previously demoted level, clear demotion alert & credit comeback.
+        val demotedFrom = prefs.getInt("last_demotion_from_level", 0)
+        if (demotedFrom > 0 && newLevel >= demotedFrom) {
+            edit.putInt("last_demotion_from_level", 0)
+            edit.putInt("last_demotion_to_level", 0)
+            edit.putInt("comebacks_completed", prefs.getInt("comebacks_completed", 0) + 1)
+        }
+        edit.apply()
+
+        // Award +2 Gold Coins ONCE EVER for crossing each 5-level milestone (Lv 5, 10, 15, ..., 50)
+        if (newLevel > prevLevel) {
+            for (lvl in (prevLevel + 1)..newLevel) {
+                if (lvl % 5 == 0) {
+                    awardGoldCoinsLocked(
+                        prefs = prefs,
+                        eventKey = "coin:level_milestone:$lvl",
+                        amount = 2,
+                        label = "Reached Level $lvl milestone",
+                        dayKey = dayKey
+                    )
+                }
+            }
+        }
         return true
     }
 
@@ -1858,13 +2749,37 @@ object BlockerEngine {
             val plan = readPlanLocked(prefs)
             val activeFocus = getActiveFocusSessionLocked(context, prefs)
             val usage = readUsageMapLocked(prefs)
+            val bonusMap = readBonusSecondsMapLocked(prefs)
+            val redemptionsMap = readIntMapLocked(prefs, "coin_redemptions_today_json")
             val dayKey = dayIndexToKey(prefs.getLong("logical_day_index", System.currentTimeMillis() / DAY_MS))
             val claimedQuests = prefs.getStringSet("quests_claimed_$dayKey", emptySet()) ?: emptySet()
+            val totalXp = prefs.getInt("total_xp", 0).coerceAtLeast(0)
+            val currentLevel = computeLevelForXp(totalXp)
+            val peakXp = max(prefs.getInt("peak_xp", totalXp), totalXp)
+            val peakLevel = max(prefs.getInt("peak_level", currentLevel), computeLevelForXp(peakXp))
 
             val obj = JSONObject()
             obj.put("logicalDayKey", dayKey)
             obj.put("clockTampered", prefs.getBoolean("clock_tampered", false))
-            obj.put("totalXp", prefs.getInt("total_xp", 0))
+            obj.put("totalXp", totalXp)
+            obj.put("peakXp", peakXp)
+            obj.put("peakLevel", peakLevel)
+            obj.put("goldCoins", prefs.getInt("gold_coins", 0).coerceAtLeast(0))
+            obj.put("goldCoinsEarnedTotal", prefs.getInt("gold_coins_earned_total", 0))
+            obj.put("goldCoinsSpentTotal", prefs.getInt("gold_coins_spent_total", 0))
+            obj.put("coinHistory", JSONArray(prefs.getString("coin_history_json", "[]") ?: "[]"))
+            obj.put("xpGainedToday", prefs.getInt("xp_gained_today", 0))
+            obj.put("xpLostToday", prefs.getInt("xp_lost_today", 0))
+            obj.put("xpLostTotal", prefs.getInt("xp_lost_total", 0))
+            obj.put("penaltiesToday", prefs.getInt("penalties_today", 0))
+            obj.put("penaltiesTotal", prefs.getInt("penalties_total", 0))
+            obj.put("focusMinutesToday", prefs.getInt("focus_minutes_today", 0))
+            obj.put("strictSessionsToday", prefs.getInt("strict_sessions_today", 0))
+            obj.put("strictSessionsTotal", prefs.getInt("strict_sessions_total", 0))
+            obj.put("lastDemotionFromLevel", prefs.getInt("last_demotion_from_level", 0))
+            obj.put("lastDemotionToLevel", prefs.getInt("last_demotion_to_level", 0))
+            obj.put("lastDemotionAtMs", prefs.getLong("last_demotion_at_ms", 0L))
+            obj.put("comebacksCompleted", prefs.getInt("comebacks_completed", 0))
             obj.put("cleanStreakDays", prefs.getInt("clean_streak_days", 0))
             obj.put("bestStreakDays", prefs.getInt("best_streak_days", 0))
             obj.put("streakFreezeTokens", prefs.getInt("streak_freeze_tokens", 0))
@@ -1879,9 +2794,16 @@ object BlockerEngine {
             obj.put("onlineDomainSourceName", domainStatus.sourceName)
             obj.put("installedAppsVersion", prefs.getInt("installed_apps_version", 1))
             val uninstalledSet = (prefs.getStringSet("uninstalled_guarded_packages", emptySet()) ?: emptySet()).toMutableSet()
+            val bonusByPkgObj = JSONObject()
+            val redemptionsByPkgObj = JSONObject()
             if (plan != null) {
                 val pm = context.packageManager
                 for (rulePkg in plan.rules.keys) {
+                    val bSec = groupBonusSecondsLocked(bonusMap, rulePkg)
+                    if (bSec > 0) bonusByPkgObj.put(rulePkg, bSec)
+                    val rCnt = redemptionsMap[canonicalCoinGroupKey(rulePkg)] ?: 0
+                    if (rCnt > 0) redemptionsByPkgObj.put(rulePkg, rCnt)
+
                     val isInstalled = try {
                         pm.getApplicationInfo(rulePkg, 0)
                         true
@@ -1895,6 +2817,8 @@ object BlockerEngine {
                     }
                 }
             }
+            obj.put("bonusSecondsToday", bonusByPkgObj)
+            obj.put("coinRedemptionsToday", redemptionsByPkgObj)
             obj.put("uninstalledGuardedPackages", JSONArray(uninstalledSet.sorted()))
 
             val usageObj = JSONObject()

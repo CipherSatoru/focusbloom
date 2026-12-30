@@ -38,6 +38,26 @@ export const EMPTY_SNAPSHOT: NativeSnapshot = {
   logicalDayKey: new Date().toISOString().slice(0, 10),
   clockTampered: false,
   totalXp: 0,
+  peakXp: 0,
+  peakLevel: 1,
+  goldCoins: 0,
+  goldCoinsEarnedTotal: 0,
+  goldCoinsSpentTotal: 0,
+  coinHistory: [],
+  bonusSecondsToday: {},
+  coinRedemptionsToday: {},
+  xpGainedToday: 0,
+  xpLostToday: 0,
+  xpLostTotal: 0,
+  penaltiesToday: 0,
+  penaltiesTotal: 0,
+  focusMinutesToday: 0,
+  strictSessionsToday: 0,
+  strictSessionsTotal: 0,
+  lastDemotionFromLevel: 0,
+  lastDemotionToLevel: 0,
+  lastDemotionAtMs: 0,
+  comebacksCompleted: 0,
   cleanStreakDays: 0,
   bestStreakDays: 0,
   streakFreezeTokens: 0,
@@ -186,11 +206,21 @@ export async function commitNativePlan(plan: {
   activeDaysOfWeek: number[];
   rules: Record<string, number>;
   customBlockedDomains: string[];
+  mutedNotificationPackages?: string[];
 }): Promise<{ success: boolean; message: string }> {
   if (!isAndroidNative) {
     return { success: true, message: 'Preview mode: plan saved locally.' };
   }
   return AppBlocker.commitPlan(JSON.stringify(plan));
+}
+
+export async function redeemGoldCoinsForExtraMinute(
+  packageName: string
+): Promise<{ success: boolean; message: string }> {
+  if (!isAndroidNative || !AppBlocker.redeemGoldCoinsForExtraMinute) {
+    return { success: false, message: 'Gold Coin redemption requires Android native shield.' };
+  }
+  return AppBlocker.redeemGoldCoinsForExtraMinute(packageName);
 }
 
 export async function getNativeSnapshot(): Promise<NativeSnapshot> {
@@ -239,7 +269,7 @@ export async function endFocusSessionEarly(): Promise<{ success: boolean; messag
 }
 
 export async function awardHabitXp(habitId: string, habitName: string): Promise<number> {
-  if (!isAndroidNative) return 30;
+  if (!isAndroidNative) return 25;
   try {
     return await AppBlocker.awardHabitXp(habitId, habitName);
   } catch {
@@ -481,7 +511,7 @@ export async function openExactAlarmSettings(): Promise<boolean> {
 
 export async function getCurrentAppVersion(): Promise<{ versionName: string; versionCode: number }> {
   if (!isAndroidNative || !AppUpdater) {
-    return { versionName: '2.3.1', versionCode: 8 };
+    return { versionName: '2.4.0', versionCode: 9 };
   }
   return AppUpdater.getCurrentVersion();
 }
@@ -496,8 +526,8 @@ export async function getUpdateExpiryStatus(): Promise<UpdateExpiryStatus> {
       targetVersionCode: -1,
       daysRemaining: 14,
       msRemaining: 14 * 86_400_000,
-      currentVersion: '2.3.1',
-      currentVersionCode: 8,
+      currentVersion: '2.4.0',
+      currentVersionCode: 9,
       canInstallNow: true,
     };
   }
@@ -513,8 +543,8 @@ export async function checkForAppUpdates(): Promise<UpdateCheckResult> {
       mandatoryExpired: false,
       daysUntilMandatory: 14,
       requiresManualDowngrade: false,
-      currentVersion: '2.3.1',
-      latestVersion: '2.3.1',
+      currentVersion: '2.4.0',
+      latestVersion: '2.4.0',
       apkSizeBytes: 0,
       releaseNotes: '',
       hasChecksum: true,

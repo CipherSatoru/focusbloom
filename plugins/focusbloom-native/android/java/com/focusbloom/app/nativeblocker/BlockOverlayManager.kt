@@ -48,6 +48,9 @@ object BlockOverlayManager {
         message: String,
         subtitleBadge: String = "FocusBloom Shield",
         isTamperAlert: Boolean = false,
+        coinActionLabel: String? = null,
+        coinHintText: String? = null,
+        onCoinRedeem: (() -> Unit)? = null,
         onReturnHome: () -> Unit
     ) {
         mainHandler.post {
@@ -89,6 +92,9 @@ object BlockOverlayManager {
                 )
                 val btnBg = Color.parseColor(if (isDark) "#8AB4F8" else "#1A73E8")
                 val btnInk = Color.parseColor(if (isDark) "#041E49" else "#FFFFFF")
+                val coinBg = Color.parseColor(if (isDark) "#382C14" else "#FEF7E0")
+                val coinInk = Color.parseColor(if (isDark) "#FDD663" else "#9A6700")
+                val coinBorder = Color.parseColor(if (isDark) "#634D1E" else "#F5D07B")
 
                 fun dp(value: Int): Int = TypedValue.applyDimension(
                     TypedValue.COMPLEX_UNIT_DIP,
@@ -175,13 +181,13 @@ object BlockOverlayManager {
                     text = message
                     setTextColor(inkSecondary)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                    typeface = Typeface.SANS_SERIF
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
                     setLineSpacing(dp(5).toFloat(), 1f)
                 }
                 card.addView(msgView, LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(28) })
+                ).apply { bottomMargin = dp(24) })
 
                 val returnBtn = TextView(context).apply {
                     text = "Return to Focus"
@@ -203,6 +209,47 @@ object BlockOverlayManager {
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ))
+
+                if (!coinActionLabel.isNullOrBlank() && onCoinRedeem != null) {
+                    var armedForConfirm = false
+                    val coinBtn = TextView(context).apply {
+                        text = coinActionLabel
+                        setTextColor(coinInk)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                        gravity = Gravity.CENTER
+                        setPadding(dp(18), dp(12), dp(18), dp(12))
+                        background = GradientDrawable().apply {
+                            setColor(coinBg)
+                            cornerRadius = dp(999).toFloat()
+                            setStroke(dp(1), coinBorder)
+                        }
+                        setOnClickListener {
+                            if (!armedForConfirm) {
+                                armedForConfirm = true
+                                text = "Tap again to confirm (−3 Gold Coins)"
+                                return@setOnClickListener
+                            }
+                            dismissImmediate(context)
+                            onCoinRedeem()
+                        }
+                    }
+                    card.addView(coinBtn, LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(12) })
+                } else if (!coinHintText.isNullOrBlank()) {
+                    val hintView = TextView(context).apply {
+                        text = coinHintText
+                        setTextColor(inkSecondary)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        gravity = Gravity.CENTER
+                    }
+                    card.addView(hintView, LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(14) })
+                }
 
                 root.addView(card, LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,

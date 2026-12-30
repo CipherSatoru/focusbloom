@@ -70,7 +70,7 @@ export default function SettingsScreen() {
   const setGuideModalOpen = useStore((s) => s.setGuideModalOpen);
   const openSetupWizard = useStore((s) => s.openSetupWizard);
 
-  const [versionText, setVersionText] = useState('2.3.1');
+  const [versionText, setVersionText] = useState('2.4.0');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [launchingUpdate, setLaunchingUpdate] = useState(false);
   const [syncingDomains, setSyncingDomains] = useState(false);

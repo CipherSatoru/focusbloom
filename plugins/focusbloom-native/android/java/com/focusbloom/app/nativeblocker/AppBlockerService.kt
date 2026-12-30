@@ -546,15 +546,54 @@ class AppBlockerService : AccessibilityService() {
     private fun enforceAppBlock(pkg: String, decision: BlockerEngine.BlockDecision) {
         BlockerEngine.recordBlockedAttempt(this, pkg)
         FocusBloomNotificationListener.sweepBlockedNow(this)
+        var coinLabel: String? = null
+        var coinHint: String? = null
+        var onCoinRedeem: (() -> Unit)? = null
+
+        if (decision.reason == "daily_limit_reached") {
+            val elig = BlockerEngine.canRedeemExtraMinute(this, pkg)
+            if (elig.eligible) {
+                coinLabel = "Use 3 Gold Coins for +1 min (Balance: ${elig.goldCoins})"
+                onCoinRedeem = {
+                    val (ok, msg) = BlockerEngine.redeemGoldCoinsForExtraMinute(this, pkg)
+                    android.widget.Toast.makeText(applicationContext, msg, android.widget.Toast.LENGTH_SHORT).show()
+                    if (ok) {
+                        try {
+                            packageManager.getLaunchIntentForPackage(pkg)?.apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                startActivity(this)
+                            }
+                        } catch (_: Exception) {
+                        }
+                    } else {
+                        performGlobalAction(GLOBAL_ACTION_HOME)
+                    }
+                }
+            } else if (elig.remainingRedemptionsToday > 0) {
+                coinHint = "Earn 3 Gold Coins to unlock +1 extra minute (Balance: ${elig.goldCoins})"
+            }
+        }
+
         ejectAndShowOverlay(
             title = decision.displayTitle,
             message = decision.detailMessage,
             badge = if (decision.reason == "focus_session") "Focus Session" else "FocusBloom Shield",
-            isTamper = decision.reason == "clock_tamper"
+            isTamper = decision.reason == "clock_tamper",
+            coinActionLabel = coinLabel,
+            coinHintText = coinHint,
+            onCoinRedeem = onCoinRedeem
         )
     }
 
-    private fun ejectAndShowOverlay(title: String, message: String, badge: String, isTamper: Boolean) {
+    private fun ejectAndShowOverlay(
+        title: String,
+        message: String,
+        badge: String,
+        isTamper: Boolean,
+        coinActionLabel: String? = null,
+        coinHintText: String? = null,
+        onCoinRedeem: (() -> Unit)? = null
+    ) {
         performGlobalAction(GLOBAL_ACTION_HOME)
         BlockOverlayManager.show(
             context = this,
@@ -562,6 +601,9 @@ class AppBlockerService : AccessibilityService() {
             message = message,
             subtitleBadge = badge,
             isTamperAlert = isTamper,
+            coinActionLabel = coinActionLabel,
+            coinHintText = coinHintText,
+            onCoinRedeem = onCoinRedeem,
             onReturnHome = { performGlobalAction(GLOBAL_ACTION_HOME) }
         )
     }
@@ -867,6 +909,15 @@ class AppBlockerService : AccessibilityService() {
             }
         }
 
+        // Allow granting Notification Access while locked ONLY when FocusBloom is not yet enabled
+        if (pkg == "com.android.settings" && !isNotificationListenerEnabled()) {
+            val root = findWindowRootForPackage(pkg)
+            val winTxt = collectWindowTextAndIds(root, maxNodes = 80).lowercase(Locale.ROOT)
+            if (isSafeNotificationAccessGrantScreen(className.lowercase(Locale.ROOT), winTxt)) {
+                return false
+            }
+        }
+
         lastSettingsFocusAppElapsedMs = 0L
         BlockerEngine.recordTamperEvent(this, "settings_click_tamper", "$pkg/$className")
         performGlobalAction(GLOBAL_ACTION_BACK)
@@ -877,6 +928,59 @@ class AppBlockerService : AccessibilityService() {
             isTamper = true
         )
         return true
+    }
+
+    private fun isNotificationListenerEnabled(): Boolean {
+        return try {
+            val enabledListeners = android.provider.Settings.Secure.getString(
+                contentResolver,
+                "enabled_notification_listeners"
+            ) ?: ""
+            enabledListeners.contains(packageName)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Narrowly matches Android's Notification Access list, detail, or confirmation dialog
+     * while explicitly excluding uninstall, Accessibility, Device Admin, Usage Access, Overlay,
+     * Developer Options, and Date & Time screens.
+     */
+    private fun isSafeNotificationAccessGrantScreen(lowerClass: String, lowerText: String): Boolean {
+        val matchesNotifAccess = lowerClass.contains("notificationaccess") ||
+            lowerClass.contains("notificationlistener") ||
+            lowerText.contains("allow notification access") ||
+            lowerText.contains("notification access") ||
+            lowerText.contains("device & app notifications") ||
+            lowerText.contains("device and app notifications") ||
+            lowerText.contains("access notifications") ||
+            lowerText.contains("read all notifications")
+        if (!matchesNotifAccess) return false
+        val hasDangerousContext = DANGEROUS_UNINSTALL_KEYWORDS.any { lowerText.contains(it) } ||
+            lowerClass.contains("accessibility") ||
+            lowerClass.contains("deviceadmin") ||
+            lowerClass.contains("installedappdetails") ||
+            lowerClass.contains("usagestats") ||
+            lowerClass.contains("appdrawoverlay") ||
+            lowerClass.contains("datetimesettings") ||
+            lowerClass.contains("developmentsettings") ||
+            lowerText.contains("accessibility") ||
+            lowerText.contains("use service") ||
+            lowerText.contains("use focusbloom") ||
+            lowerText.contains("use focus blossom") ||
+            lowerText.contains("use focus bloom") ||
+            lowerText.contains("device admin") ||
+            lowerText.contains("usage access") ||
+            lowerText.contains("display over other apps") ||
+            lowerText.contains("appear on top") ||
+            lowerText.contains("background restriction") ||
+            lowerText.contains("pause app activity") ||
+            lowerText.contains("usb debugging") ||
+            lowerText.contains("wireless debugging") ||
+            lowerText.contains("private dns") ||
+            lowerText.contains("set time automatically")
+        return !hasDangerousContext
     }
 
     private fun isOemSecurityOrPowerPackage(pkg: String): Boolean {
@@ -1059,6 +1163,17 @@ class AppBlockerService : AccessibilityService() {
         val isGeneralAccList = isSettingsApp && !isFocusHeader && !isExplicitDeviceAdminDeactivate &&
             isMultiAppListHeader(root, lowerText, lowerClass)
 
+        // Allow granting Notification Access while locked ONLY while FocusBloom is NOT yet enabled
+        // as a notification listener. Once turned ON, isNotificationListenerEnabled() immediately
+        // flips to true and revocation is strictly blocked across all tamper branches.
+        val notifListenerAlreadyEnabled = isNotificationListenerEnabled()
+        if (isSettingsApp && !notifListenerAlreadyEnabled &&
+            isSafeNotificationAccessGrantScreen(lowerClass, lowerText)
+        ) {
+            lastSettingsFocusAppElapsedMs = 0L
+            return false
+        }
+
         // Clear scrolled FocusBloom App Info context immediately when leaving Settings,
         // opening ANY other app's App Info, or returning to a multi-app list!
         if (!isSettingsApp || isOtherHeader || isGeneralAccList) {
@@ -1074,7 +1189,7 @@ class AppBlockerService : AccessibilityService() {
                 lowerText.contains("allow display over other apps") ||
                 lowerText.contains("permit usage access") ||
                 lowerText.contains("allow usage tracking") ||
-                lowerText.contains("allow notification access")))
+                (notifListenerAlreadyEnabled && lowerText.contains("allow notification access"))))
         ) {
             lastSettingsFocusAppElapsedMs = nowElapsed
         }
@@ -1203,21 +1318,22 @@ class AppBlockerService : AccessibilityService() {
                 )
 
             // FocusBloom's OWN Special Access / Battery detail page (NEVER multi-app lists!)
+            // Allow turning Notification Access ON while locked if it is currently disabled; block turning it OFF once enabled.
             val isSpecialAccessRevoke = !isAllAppsList && !isGeneralAccList && !isOtherHeader && (
                 ((isFocusHeader || stickyOwnSettingsPage) && (lowerClass.contains("appdrawoverlay") ||
                     lowerClass.contains("usagestats") ||
-                    lowerClass.contains("notificationaccess") ||
+                    (notifListenerAlreadyEnabled && lowerClass.contains("notificationaccess")) ||
                     lowerClass.contains("battery") ||
                     lowerText.contains("display over other apps") ||
                     lowerText.contains("appear on top") ||
                     lowerText.contains("usage access") ||
-                    lowerText.contains("notification access") ||
+                    (notifListenerAlreadyEnabled && lowerText.contains("notification access")) ||
                     lowerText.contains("background restriction") ||
                     lowerText.contains("pause app activity"))) ||
                     (mentionsFocusApp && (lowerText.contains("allow display over other apps") ||
                         lowerText.contains("permit usage access") ||
                         lowerText.contains("allow usage tracking") ||
-                        lowerText.contains("allow notification access") ||
+                        (notifListenerAlreadyEnabled && lowerText.contains("allow notification access")) ||
                         lowerText.contains("background restriction") ||
                         lowerText.contains("pause app activity")))
                 )

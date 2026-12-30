@@ -217,7 +217,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                     prefs.edit().putLong("last_auto_check_ms", BlockerEngine.getTrustedTimeTuple(appCtx).first).apply()
                     val installed = getInstalledPackageInfoStatic(appCtx)
                     val currentCode = getLongVersionCodeStatic(installed)
-                    val currentVer = installed.versionName ?: "2.3.1"
+                    val currentVer = installed.versionName ?: "2.4.0"
                     val releaseJson = fetchJsonOverHttpsStatic(LATEST_RELEASE_API) ?: return@execute
                     val tagName = releaseJson.optString("tag_name", "").trim()
                     val latestVer = tagName.removePrefix("v").removePrefix("V")
@@ -690,7 +690,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         try {
             val installed = getInstalledPackageInfo()
             val installedCode = getLongVersionCodeCompat(installed)
-            val currentVersionName = installed.versionName ?: "2.3.1"
+            val currentVersionName = installed.versionName ?: "2.4.0"
             val expiry = computeExpiryStateStatic(reactContext, installedCode)
             val canInstall = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 reactContext.packageManager.canRequestPackageInstalls()
@@ -854,7 +854,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         try {
             val info = getInstalledPackageInfo()
             val map = Arguments.createMap().apply {
-                putString("versionName", info.versionName ?: "2.3.1")
+                putString("versionName", info.versionName ?: "2.4.0")
                 putDouble("versionCode", getLongVersionCodeCompat(info).toDouble())
             }
             promise.resolve(map)
@@ -914,7 +914,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
         executor.execute {
             try {
                 val installed = getInstalledPackageInfo()
-                val currentVersionName = installed.versionName ?: "2.3.1"
+                val currentVersionName = installed.versionName ?: "2.4.0"
                 val currentVersionCode = getLongVersionCodeCompat(installed)
 
                 val plan = BlockerEngine.getPlan(reactContext)
@@ -1078,7 +1078,7 @@ class AppUpdaterModule(private val reactContext: ReactApplicationContext) :
                 } catch (_: Exception) {
                     null
                 }
-                val fallbackVer = installedFallback?.versionName ?: "2.3.1"
+                val fallbackVer = installedFallback?.versionName ?: "2.4.0"
                 val fallbackCode = installedFallback?.let { getLongVersionCodeCompat(it) } ?: -1L
                 val cachedExpiry = if (fallbackCode > 0L) computeExpiryStateStatic(reactContext, fallbackCode) else null
                 val res = Arguments.createMap().apply {

@@ -116,7 +116,7 @@ class FocusBloomDeviceAdmin : DeviceAdminReceiver() {
 
                 for (pkg in candidatePackages) {
                     if (SocialCatalog.isEssentialPackage(pkg)) continue
-                    val limit = BlockerEngine.resolveDailyLimitSeconds(context, pkg)
+                    val limit = BlockerEngine.resolveEffectiveDailyLimitSeconds(context, pkg)
                     if (limit == null) {
                         toUnsuspend.add(pkg)
                         continue
@@ -159,6 +159,19 @@ class FocusBloomDeviceAdmin : DeviceAdminReceiver() {
 
         fun suspendPackageIfOwner(context: Context, packageName: String) {
             suspendPackagesIfOwner(context, listOf(packageName))
+        }
+
+        fun unsuspendPackagesIfOwner(context: Context, packages: Collection<String>) {
+            if (!isDeviceOwner(context) || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+            val target = packages.filter { it.isNotBlank() && !SocialCatalog.isEssentialPackage(it) }.distinct()
+            if (target.isEmpty()) return
+            val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+            val admin = componentName(context)
+            try {
+                dpm.setPackagesSuspended(admin, target.toTypedArray(), false)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error unsuspending packages for bonus minute", e)
+            }
         }
 
         fun releaseAllRestrictions(context: Context) {

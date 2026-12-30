@@ -18,15 +18,77 @@ export interface BotanicalRank {
 
 export const BOTANICAL_STAGES: Array<{ name: string; league: string; minXp: number }> = [
   { name: 'Seed', league: 'Starter', minXp: 0 },
-  { name: 'Root', league: 'Starter', minXp: 250 },
-  { name: 'Sprout', league: 'Bronze', minXp: 600 },
-  { name: 'Seedling', league: 'Bronze', minXp: 1100 },
-  { name: 'Stem', league: 'Silver', minXp: 1800 },
-  { name: 'Bud', league: 'Silver', minXp: 2700 },
-  { name: 'Blossom', league: 'Gold', minXp: 3800 },
-  { name: 'Branch', league: 'Gold', minXp: 5200 },
-  { name: 'Canopy', league: 'Emerald', minXp: 7000 },
-  { name: 'Still Forest', league: 'Summit', minXp: 9500 },
+  { name: 'Root', league: 'Bronze', minXp: 520 },
+  { name: 'Sprout', league: 'Bronze', minXp: 1400 },
+  { name: 'Seedling', league: 'Silver', minXp: 3400 },
+  { name: 'Stem', league: 'Silver', minXp: 7000 },
+  { name: 'Bud', league: 'Gold', minXp: 13000 },
+  { name: 'Blossom', league: 'Platinum', minXp: 23000 },
+  { name: 'Branch', league: 'Emerald', minXp: 40000 },
+  { name: 'Canopy', league: 'Diamond', minXp: 75000 },
+  { name: 'Still Forest', league: 'Summit', minXp: 140000 },
+];
+
+export interface PenaltyTierInfo {
+  severity: 'minor' | 'moderate' | 'severe' | 'critical';
+  title: string;
+  xpRange: string;
+  trigger: string;
+  extraEffect?: string;
+}
+
+export const PENALTY_TIERS: PenaltyTierInfo[] = [
+  {
+    severity: 'minor',
+    title: 'Tier 1 · Impulse Slip',
+    xpRange: '−20 XP',
+    trigger: 'Opening blocked apps or social sites 3+ times in a day (first 2 are warnings).',
+  },
+  {
+    severity: 'moderate',
+    title: 'Tier 2 · Broken Focus / Snoozed Alarm',
+    xpRange: '−65 to −75 XP',
+    trigger: 'Quitting a Focus Session early (−65 XP), missing a Stay-Awake Check-In (−75 XP), or ignoring an alarm for 5 min (−75 XP auto-snooze).',
+  },
+  {
+    severity: 'severe',
+    title: 'Tier 3 · Decay / Abandoned Alarm',
+    xpRange: '−120 to −240 XP',
+    trigger: 'Ending a day without an active plan (−120 to −240 XP; Freeze Shield cuts decay 50%) or abandoning a ringing alarm through 30m of snoozes (−200 XP).',
+    extraEffect: 'Resets clean streak to 0d',
+  },
+  {
+    severity: 'critical',
+    title: 'Tier 4 · Tamper Violation',
+    xpRange: '−220 to −350 XP',
+    trigger: 'Disabling shields (−220 XP), uninstall/reinstall bypass (−300 XP), or changing clock/timezone (−350 XP).',
+    extraEffect: 'Resets streak to 0d · Confiscates 1 Gold Coin · Can demote Level',
+  },
+];
+
+export const GOLD_COIN_EXCHANGE_COST = 3;
+
+export const GOLD_COIN_SOURCES: Array<{ title: string; coins: string; detail: string }> = [
+  {
+    title: '45m+ Strict Focus Session',
+    coins: '+1 Coin',
+    detail: 'Complete a non-cancellable Strict Focus block of 45+ minutes (max 1/day).',
+  },
+  {
+    title: 'All-Clear Daily Sweep (5/5)',
+    coins: '+1 Coin',
+    detail: 'Finish and claim all 5 Daily Quests in a single day (max 1/day).',
+  },
+  {
+    title: 'Clean Streak Milestones',
+    coins: '+1 / +2 Coins',
+    detail: 'Every 3rd clean day earns +1 Coin; every 7-day milestone earns +2 Coins.',
+  },
+  {
+    title: 'Every 5th Level & Long Plans',
+    coins: '+2 to +5 Coins',
+    detail: 'Lv.5/10/15… milestones earn +2 Coins once ever; 14d (+3) and 30d (+5) strict plans.',
+  },
 ];
 
 export const DEFAULT_SOCIAL_APPS: Array<{
@@ -43,6 +105,21 @@ export const DEFAULT_SOCIAL_APPS: Array<{
   { packageName: 'com.google.android.youtube', name: 'YouTube', groupId: 'youtube' },
 ];
 
+/**
+ * Exact XP threshold required to reach a given level (1..50).
+ * Matches native Kotlin `BlockerEngine.computeLevelForXp` bit-for-bit:
+ * Step(L) = 220 + (L - 1) * 75 + (L - 1)^2 * 4
+ */
+export function getXpThresholdForLevel(targetLevel: number): number {
+  const clamped = Math.max(1, Math.min(50, Math.floor(targetLevel)));
+  let threshold = 0;
+  for (let lvl = 1; lvl < clamped; lvl++) {
+    const idx = lvl - 1;
+    threshold += 220 + idx * 75 + idx * idx * 4;
+  }
+  return threshold;
+}
+
 export function computeLevelFromXp(totalXp: number): {
   level: number;
   levelStartXp: number;
@@ -52,26 +129,38 @@ export function computeLevelFromXp(totalXp: number): {
   xpNeededForLevel: number;
 } {
   const safeXp = Math.max(0, Math.floor(totalXp));
-  // Smooth quadratic progression: Level 1 = 0, Level 2 = 120, Level 3 = 270, Level 4 = 450...
   let level = 1;
   let threshold = 0;
-  let step = 120;
-  while (level < 50 && safeXp >= threshold + step) {
+  let step = 220;
+  while (level < 50) {
+    const idx = level - 1;
+    step = 220 + idx * 75 + idx * idx * 4;
+    if (safeXp < threshold + step) break;
     threshold += step;
     level += 1;
-    step += 30;
   }
-  const nextLevelXp = threshold + step;
+  const currentIdx = level - 1;
+  const currentStep = 220 + currentIdx * 75 + currentIdx * currentIdx * 4;
+  const nextLevelXp = threshold + currentStep;
   const xpIntoLevel = safeXp - threshold;
-  const levelProgress = Math.max(0, Math.min(1, xpIntoLevel / step));
+  const levelProgress =
+    level >= 50 ? 1 : Math.max(0, Math.min(1, xpIntoLevel / currentStep));
   return {
     level,
     levelStartXp: threshold,
     nextLevelXp,
     levelProgress,
     xpIntoLevel,
-    xpNeededForLevel: step,
+    xpNeededForLevel: currentStep,
   };
+}
+
+export function estimateFocusSessionXp(minutes: number, strict: boolean): number {
+  const safeMins = Math.floor(minutes);
+  if (safeMins < 5) return 0;
+  const baseXp = 20 + safeMins * 2;
+  const raw = strict ? Math.floor((baseXp * 135) / 100) : baseXp;
+  return Math.min(450, raw);
 }
 
 export function getBotanicalRank(totalXp: number): BotanicalRank {
@@ -105,7 +194,69 @@ export function getBotanicalRank(totalXp: number): BotanicalRank {
 
 export function getStreakMultiplier(cleanStreakDays: number): number {
   const days = Math.max(0, cleanStreakDays);
-  return Math.min(2.0, Number((1.0 + days * 0.1).toFixed(1)));
+  return Math.min(2.5, Number((1.0 + days * 0.1).toFixed(1)));
+}
+
+export interface DisciplineGradeResult {
+  grade: 'S' | 'A' | 'B' | 'C' | 'D';
+  label: string;
+  tone: 'success' | 'primary' | 'warning' | 'danger';
+}
+
+export function computeDisciplineGrade(snapshot: NativeSnapshot): DisciplineGradeResult {
+  const penaltiesToday = snapshot.penaltiesToday || 0;
+  const xpLostToday = snapshot.xpLostToday || 0;
+  const focusMins = snapshot.focusMinutesToday || 0;
+  const isLocked = Boolean(snapshot.plan?.isLocked && snapshot.plan.remainingCommitmentMs > 0);
+
+  if (snapshot.tamperEventsToday > 0 || penaltiesToday >= 3 || xpLostToday >= 200) {
+    return { grade: 'D', label: 'Under Penalty', tone: 'danger' };
+  }
+  if (penaltiesToday >= 2 || xpLostToday >= 65) {
+    return { grade: 'C', label: 'Slipping', tone: 'warning' };
+  }
+  if (penaltiesToday === 1) {
+    return { grade: 'B', label: 'Watchful', tone: 'warning' };
+  }
+  if (
+    (isLocked && snapshot.cleanStreakDays >= 7 && focusMins >= 25) ||
+    (snapshot.cleanStreakDays >= 14 && isLocked)
+  ) {
+    return { grade: 'S', label: 'Apex Focus', tone: 'success' };
+  }
+  if (isLocked || snapshot.cleanStreakDays >= 3 || focusMins >= 25) {
+    return { grade: 'A', label: 'Disciplined', tone: 'primary' };
+  }
+  return { grade: 'B', label: 'Building', tone: 'primary' };
+}
+
+export interface DemotionStatus {
+  isBelowPeak: boolean;
+  peakLevel: number;
+  xpToReclaimPeak: number;
+  atDemotionRisk: boolean;
+  bufferXp: number;
+  dropTargetLevel: number;
+}
+
+export function computeDemotionStatus(snapshot: NativeSnapshot): DemotionStatus {
+  const safeXp = Math.max(0, Math.floor(snapshot.totalXp || 0));
+  const levelInfo = computeLevelFromXp(safeXp);
+  const peakLevel = Math.max(levelInfo.level, snapshot.peakLevel || levelInfo.level);
+  const isBelowPeak = levelInfo.level < peakLevel;
+  const xpToReclaimPeak = isBelowPeak
+    ? Math.max(1, getXpThresholdForLevel(peakLevel) - safeXp)
+    : 0;
+  const atDemotionRisk = levelInfo.level > 1 && levelInfo.xpIntoLevel <= 80;
+
+  return {
+    isBelowPeak,
+    peakLevel,
+    xpToReclaimPeak,
+    atDemotionRisk,
+    bufferXp: levelInfo.xpIntoLevel,
+    dropTargetLevel: Math.max(1, levelInfo.level - 1),
+  };
 }
 
 export function buildDailyQuests(
@@ -114,19 +265,24 @@ export function buildDailyQuests(
   habitsCompletedToday: number
 ): DailyQuestItem[] {
   const claimed = new Set(snapshot.claimedQuestIdsToday || []);
-  const shieldReady = permissions.accessibility && permissions.usageAccess;
+  const shieldReady =
+    permissions.accessibility &&
+    permissions.usageAccess &&
+    permissions.overlay &&
+    permissions.deviceAdmin;
   const hasLockedPlan = Boolean(snapshot.plan?.isLocked && snapshot.plan.remainingCommitmentMs > 0);
   const focusSessionsToday = (snapshot.xpHistory || []).filter(
     (e) => e.date === snapshot.logicalDayKey && e.id.startsWith('focus:')
   ).length;
-  const blocksToday = snapshot.blockedAttemptsToday || 0;
+  const focusMinutesToday = snapshot.focusMinutesToday || 0;
+  const cleanToday = (snapshot.penaltiesToday || 0) === 0 && snapshot.tamperEventsToday === 0;
 
   return [
     {
       id: 'shield_active',
-      title: 'Keep Shield Active',
-      description: 'Have Focus Shield and Usage Access active today.',
-      xpReward: 35,
+      title: 'Fortress Active',
+      description: 'Keep Accessibility, Usage Access, Overlay & Uninstall Guard active.',
+      xpReward: 30,
       progress: shieldReady ? 1 : 0,
       target: 1,
       completed: shieldReady,
@@ -134,43 +290,43 @@ export function buildDailyQuests(
     },
     {
       id: 'focus_sprint',
-      title: 'Complete a Focus Session',
-      description: 'Finish at least one timed Study or Focus block today.',
-      xpReward: 60,
+      title: 'First Focus Block',
+      description: 'Finish at least one timed Focus session (5+ min) today.',
+      xpReward: 65,
       progress: Math.min(1, focusSessionsToday),
       target: 1,
       completed: focusSessionsToday >= 1,
       claimed: claimed.has('focus_sprint'),
     },
     {
+      id: 'deep_study_45',
+      title: 'Deep Study Sprint (45m)',
+      description: 'Log 45+ total minutes of completed Focus sessions today.',
+      xpReward: 95,
+      progress: Math.min(45, focusMinutesToday),
+      target: 45,
+      completed: focusMinutesToday >= 45,
+      claimed: claimed.has('deep_study_45'),
+    },
+    {
+      id: 'commitment_keeper',
+      title: 'Zero-Slip Commitment',
+      description: 'Hold an active locked plan with zero penalties or tamper events today.',
+      xpReward: 70,
+      progress: hasLockedPlan && cleanToday ? 1 : 0,
+      target: 1,
+      completed: hasLockedPlan && cleanToday,
+      claimed: claimed.has('commitment_keeper'),
+    },
+    {
       id: 'habit_builder',
       title: 'Check Off a Daily Habit',
       description: 'Complete at least one daily habit in Focus.',
-      xpReward: 45,
+      xpReward: 40,
       progress: Math.min(1, habitsCompletedToday),
       target: 1,
       completed: habitsCompletedToday >= 1,
       claimed: claimed.has('habit_builder'),
-    },
-    {
-      id: 'commitment_keeper',
-      title: 'Stay Locked In',
-      description: 'Hold an active locked plan with zero tamper events today.',
-      xpReward: 50,
-      progress: hasLockedPlan && snapshot.tamperEventsToday === 0 ? 1 : 0,
-      target: 1,
-      completed: hasLockedPlan && snapshot.tamperEventsToday === 0,
-      claimed: claimed.has('commitment_keeper'),
-    },
-    {
-      id: 'impulse_resisted',
-      title: 'Resist 3 Distractions',
-      description: 'Let FocusBloom catch and stop 3 impulse opens today.',
-      xpReward: 40,
-      progress: Math.min(3, blocksToday),
-      target: 3,
-      completed: blocksToday >= 3,
-      claimed: claimed.has('impulse_resisted'),
     },
   ];
 }
@@ -183,8 +339,12 @@ export function buildAchievementBadges(
   const streak = Math.max(snapshot.cleanStreakDays, snapshot.bestStreakDays);
   const totalBlocks = snapshot.blockedAttemptsTotal || 0;
   const totalXp = snapshot.totalXp || 0;
+  const levelInfo = computeLevelFromXp(totalXp);
+  const peakLevel = Math.max(levelInfo.level, snapshot.peakLevel || levelInfo.level);
   const hasLockedPlan = Boolean(snapshot.plan?.isLocked && snapshot.plan.remainingCommitmentMs > 0);
   const focusCount = (snapshot.xpHistory || []).filter((e) => e.id.startsWith('focus:')).length;
+  const strictCount = snapshot.strictSessionsTotal || 0;
+  const comebacks = snapshot.comebacksCompleted || 0;
 
   return [
     {
@@ -192,7 +352,7 @@ export function buildAchievementBadges(
       title: 'First Commitment',
       description: 'Lock your first strict focus plan.',
       tier: 'bronze',
-      unlocked: hasLockedPlan || totalXp >= 100,
+      unlocked: hasLockedPlan || totalXp >= 220,
       progressLabel: hasLockedPlan ? 'Unlocked' : 'Lock a plan',
     },
     {
@@ -225,18 +385,18 @@ export function buildAchievementBadges(
     {
       id: 'iron_month',
       title: 'Iron Month',
-      description: 'Reach a 30-day clean streak.',
+      description: 'Reach a 30-day clean streak (2.5x multiplier unlocked).',
       tier: 'gold',
       unlocked: streak >= 30,
       progressLabel: `${Math.min(streak, 30)}/30 days`,
     },
     {
-      id: 'impulse_slayer',
-      title: 'Impulse Slayer',
-      description: 'Block 25 distraction attempts.',
-      tier: 'bronze',
-      unlocked: totalBlocks >= 25,
-      progressLabel: `${Math.min(totalBlocks, 25)}/25 blocked`,
+      id: 'strict_master',
+      title: 'Iron Will',
+      description: 'Complete 10 Strict Mode Focus sessions without quitting.',
+      tier: 'gold',
+      unlocked: strictCount >= 10,
+      progressLabel: `${Math.min(strictCount, 10)}/10 strict`,
     },
     {
       id: 'deep_scholar',
@@ -247,6 +407,22 @@ export function buildAchievementBadges(
       progressLabel: `${Math.min(focusCount, 5)}/5 sessions`,
     },
     {
+      id: 'level_10_vet',
+      title: 'Silver Veteran',
+      description: 'Climb to Level 10 and defend your rank.',
+      tier: 'silver',
+      unlocked: peakLevel >= 10,
+      progressLabel: `Lv.${Math.min(peakLevel, 10)}/10`,
+    },
+    {
+      id: 'comeback_king',
+      title: 'Rank Reclaimed',
+      description: 'Recover from a level demotion and win your lost rank back.',
+      tier: 'gold',
+      unlocked: comebacks >= 1,
+      progressLabel: comebacks >= 1 ? `${comebacks}x reclaimed` : 'Reclaim a lost level',
+    },
+    {
       id: 'early_riser',
       title: 'Mission Waker',
       description: 'Set up an unstoppable Wake-Up Alarm mission.',
@@ -255,12 +431,20 @@ export function buildAchievementBadges(
       progressLabel: alarmCount > 0 ? 'Unlocked' : 'Add an alarm',
     },
     {
+      id: 'impulse_slayer',
+      title: 'Gatekeeper',
+      description: 'Let FocusBloom block 25 distraction attempts.',
+      tier: 'bronze',
+      unlocked: totalBlocks >= 25,
+      progressLabel: `${Math.min(totalBlocks, 25)}/25 blocked`,
+    },
+    {
       id: 'xp_summit',
-      title: 'Summit Scholar',
-      description: 'Accumulate 5,000 total XP.',
+      title: 'Gold Bud Scholar',
+      description: 'Reach Gold League (13,000 total XP).',
       tier: 'emerald',
-      unlocked: totalXp >= 5000,
-      progressLabel: `${Math.min(totalXp, 5000)}/5,000 XP`,
+      unlocked: totalXp >= 13000,
+      progressLabel: `${Math.min(totalXp, 13000).toLocaleString()}/13,000 XP`,
     },
   ];
 }

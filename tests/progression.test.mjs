@@ -5,9 +5,16 @@ import path from 'node:path';
 
 import {
   BOTANICAL_STAGES,
+  PENALTY_TIERS,
+  GOLD_COIN_EXCHANGE_COST,
+  GOLD_COIN_SOURCES,
   computeLevelFromXp,
+  getXpThresholdForLevel,
+  estimateFocusSessionXp,
   getBotanicalRank,
   getStreakMultiplier,
+  computeDisciplineGrade,
+  computeDemotionStatus,
   computeShieldLevel,
   computePlanProgress,
   buildDailyQuests,
@@ -23,42 +30,127 @@ import {
 
 // ─── Behavioral Unit Tests ────────────────────────────────────────────────────
 
-test('getBotanicalRank & computeLevelFromXp handle XP boundaries cleanly from Seed to Still Forest', () => {
+test('getBotanicalRank & computeLevelFromXp enforce balanced meaningful progression from Seed to Still Forest', () => {
   const neg = getBotanicalRank(-100);
   assert.equal(neg.stageIndex, 0);
   assert.equal(neg.name, 'Seed');
   assert.equal(neg.level, 1);
   assert.equal(neg.progress, 0);
 
-  const root = getBotanicalRank(250);
+  const root = getBotanicalRank(520);
   assert.equal(root.stageIndex, 1);
   assert.equal(root.name, 'Root');
+  assert.equal(root.league, 'Bronze');
 
-  const sprout = getBotanicalRank(600);
+  const sprout = getBotanicalRank(1400);
   assert.equal(sprout.stageIndex, 2);
   assert.equal(sprout.name, 'Sprout');
 
-  const maxRank = getBotanicalRank(9500);
+  const goldBud = getBotanicalRank(13000);
+  assert.equal(goldBud.name, 'Bud');
+  assert.equal(goldBud.league, 'Gold');
+
+  const maxRank = getBotanicalRank(140000);
   assert.equal(maxRank.stageIndex, BOTANICAL_STAGES.length - 1);
   assert.equal(maxRank.name, 'Still Forest');
+  assert.equal(maxRank.league, 'Summit');
   assert.equal(maxRank.progress, 1);
   assert.equal(maxRank.xpToNext, 0);
 
   const lvl1 = computeLevelFromXp(0);
   assert.equal(lvl1.level, 1);
   assert.equal(lvl1.xpIntoLevel, 0);
+  assert.equal(lvl1.xpNeededForLevel, 220);
 
-  const lvl2 = computeLevelFromXp(120);
+  const lvl2 = computeLevelFromXp(220);
   assert.equal(lvl2.level, 2);
   assert.equal(lvl2.xpIntoLevel, 0);
+  assert.equal(getXpThresholdForLevel(2), 220);
+  assert.equal(getXpThresholdForLevel(3), 519);
+
+  // Strict focus bonus (+35%) and 5m minimum
+  assert.equal(estimateFocusSessionXp(4, true), 0);
+  assert.equal(estimateFocusSessionXp(25, false), 70);
+  assert.equal(estimateFocusSessionXp(25, true), 94);
+  assert.equal(estimateFocusSessionXp(45, true), 148);
 });
 
-test('getStreakMultiplier scales +0.1x per day and caps at 2.0x', () => {
+test('getStreakMultiplier scales +0.1x per day and caps at 2.5x', () => {
   assert.equal(getStreakMultiplier(0), 1.0);
   assert.equal(getStreakMultiplier(1), 1.1);
   assert.equal(getStreakMultiplier(5), 1.5);
   assert.equal(getStreakMultiplier(10), 2.0);
-  assert.equal(getStreakMultiplier(45), 2.0);
+  assert.equal(getStreakMultiplier(15), 2.5);
+  assert.equal(getStreakMultiplier(45), 2.5);
+});
+
+test('computeDisciplineGrade and computeDemotionStatus reflect penalties, demotions, and reclaim XP accurately', () => {
+  const baseSnap = {
+    logicalDayKey: '2026-12-29',
+    clockTampered: false,
+    totalXp: 460, // Level 2 (threshold 220, Level 3 is 519)
+    peakLevel: 3,
+    xpLostToday: 75,
+    penaltiesToday: 1,
+    focusMinutesToday: 0,
+    cleanStreakDays: 0,
+    bestStreakDays: 5,
+    streakFreezeTokens: 0,
+    blockedAttemptsToday: 2,
+    blockedAttemptsTotal: 10,
+    tamperEventsToday: 0,
+    xpHistory: [],
+    claimedQuestIdsToday: [],
+    onlineDomainCount: 3800,
+    onlineDomainLastSyncMs: 1,
+    onlineDomainSyncEnabled: true,
+    onlineDomainSourceName: 'StevenBlack',
+    usageSecondsToday: {},
+    plan: null,
+    activeFocusSession: null,
+  };
+
+  assert.equal(computeDisciplineGrade(baseSnap).grade, 'C');
+  assert.equal(computeDisciplineGrade({ ...baseSnap, tamperEventsToday: 1 }).grade, 'D');
+  assert.equal(
+    computeDisciplineGrade({
+      ...baseSnap,
+      xpLostToday: 0,
+      penaltiesToday: 0,
+      cleanStreakDays: 10,
+      focusMinutesToday: 45,
+      plan: {
+        planId: 'p1',
+        name: 'Strict',
+        isLocked: true,
+        strictMode: true,
+        blockAllSocial: true,
+        freezeUpdatesWhileLocked: false,
+        networkDnsShieldEnabled: false,
+        createdAtUtcMs: 1,
+        durationDays: 30,
+        remainingCommitmentMs: 10 * 86_400_000,
+        anchoredTzOffsetMs: 0,
+        activeDaysOfWeek: [1, 2, 3, 4, 5, 6, 7],
+        rules: {},
+        customBlockedDomains: [],
+      },
+    }).grade,
+    'S'
+  );
+
+  const demo = computeDemotionStatus(baseSnap);
+  assert.equal(demo.isBelowPeak, true);
+  assert.equal(demo.peakLevel, 3);
+  assert.equal(demo.xpToReclaimPeak, 519 - 460);
+
+  const risk = computeDemotionStatus({ ...baseSnap, totalXp: 260, peakLevel: 2 });
+  assert.equal(risk.atDemotionRisk, true);
+  assert.equal(risk.dropTargetLevel, 1);
+
+  assert.equal(PENALTY_TIERS.length, 4);
+  assert.equal(GOLD_COIN_EXCHANGE_COST, 3);
+  assert.ok(GOLD_COIN_SOURCES.length >= 4);
 });
 
 test('computeShieldLevel classifies all 4 tiers accurately', () => {
@@ -126,13 +218,18 @@ test('buildDailyQuests and buildAchievementBadges evaluate real progress & claim
     logicalDayKey: '2026-12-28',
     clockTampered: false,
     totalXp: 1200,
+    peakLevel: 10,
+    focusMinutesToday: 50,
+    strictSessionsTotal: 10,
+    comebacksCompleted: 1,
+    penaltiesToday: 0,
     cleanStreakDays: 7,
     bestStreakDays: 7,
     streakFreezeTokens: 1,
     blockedAttemptsToday: 4,
     blockedAttemptsTotal: 30,
     tamperEventsToday: 0,
-    xpHistory: [{ id: 'focus:1', amount: 60, label: 'Focus', date: '2026-12-28', timestamp: 1 }],
+    xpHistory: [{ id: 'focus:1', amount: 148, label: 'Focus', date: '2026-12-28', timestamp: 1 }],
     claimedQuestIdsToday: ['shield_active'],
     onlineDomainCount: 3800,
     onlineDomainLastSyncMs: 1,
@@ -159,12 +256,14 @@ test('buildDailyQuests and buildAchievementBadges evaluate real progress & claim
 
   const quests = buildDailyQuests(snap, perms, 1);
   assert.equal(quests.find((q) => q.id === 'shield_active')?.claimed, true);
-  assert.equal(quests.find((q) => q.id === 'impulse_resisted')?.completed, true);
+  assert.equal(quests.find((q) => q.id === 'deep_study_45')?.completed, true);
   assert.equal(quests.find((q) => q.id === 'focus_sprint')?.completed, true);
 
   const badges = buildAchievementBadges(snap, perms, 1);
   assert.equal(badges.find((b) => b.id === 'week_warrior')?.unlocked, true);
-  assert.equal(badges.find((b) => b.id === 'impulse_slayer')?.unlocked, true);
+  assert.equal(badges.find((b) => b.id === 'strict_master')?.unlocked, true);
+  assert.equal(badges.find((b) => b.id === 'level_10_vet')?.unlocked, true);
+  assert.equal(badges.find((b) => b.id === 'comeback_king')?.unlocked, true);
   assert.equal(badges.find((b) => b.id === 'shield_fortress')?.unlocked, true);
 });
 
@@ -216,6 +315,7 @@ test('Native Kotlin files exist under canonical package com.focusbloom.app.nativ
     'FocusDnsVpnService.kt',
     'FocusBloomBootReceiver.kt',
     'UpdateInstallReceiver.kt',
+    'UpdateDownloadService.kt',
     'StudentAlarmEngine.kt',
     'AlarmRingingService.kt',
     'AlarmReceiver.kt',
@@ -233,19 +333,22 @@ test('Native Kotlin files exist under canonical package com.focusbloom.app.nativ
   }
 });
 
-test('Native modules enforce Device Admin result, precision tamper/browser guards, online sync, and auto-updater invariants', () => {
+test('Native modules enforce Device Admin result, precision tamper/browser guards, penalties, notification ratchet, alarm snooze, and Gold Coins invariants', () => {
   const nativeDir = path.resolve('plugins/focusbloom-native/android/java/com/focusbloom/app/nativeblocker');
   const moduleKt = fs.readFileSync(path.join(nativeDir, 'AppBlockerModule.kt'), 'utf8');
   const serviceKt = fs.readFileSync(path.join(nativeDir, 'AppBlockerService.kt'), 'utf8');
   const watchdogKt = fs.readFileSync(path.join(nativeDir, 'ProtectionWatchdogService.kt'), 'utf8');
   const catalogKt = fs.readFileSync(path.join(nativeDir, 'SocialCatalog.kt'), 'utf8');
   const updaterKt = fs.readFileSync(path.join(nativeDir, 'AppUpdaterModule.kt'), 'utf8');
+  const alarmSvcKt = fs.readFileSync(path.join(nativeDir, 'AlarmRingingService.kt'), 'utf8');
+  const notifKt = fs.readFileSync(path.join(nativeDir, 'FocusBloomNotificationListener.kt'), 'utf8');
   const pluginJs = fs.readFileSync(path.resolve('plugins/focusbloom-native/index.js'), 'utf8');
   const adminXml = fs.readFileSync(path.resolve('plugins/focusbloom-native/android/res/xml/device_admin.xml'), 'utf8');
 
   assert.ok(moduleKt.includes('REQ_DEVICE_ADMIN'), 'Device Admin must use startActivityForResult');
   assert.ok(moduleKt.includes('openDeviceAdminSettings'), 'Device Admin direct settings fallback must exist');
   assert.ok(moduleKt.includes('accessibilityNeedsRebind'), 'Permissions must detect unbound AccessibilityService honestly');
+  assert.ok(moduleKt.includes('redeemGoldCoinsForExtraMinute'), 'Gold Coin +1 min redemption bridge must exist');
   assert.ok(pluginJs.includes('focusbloom_admin_description'), 'DeviceAdminReceiver must declare android:description for OEMs');
   assert.ok(adminXml.includes('<force-lock />'), 'device_admin.xml must include <force-lock /> for OEM compatibility');
   assert.ok(serviceKt.includes('isRunningAppsSheetText'), 'Must guard OEM Running Apps / Active Apps bottom sheets');
@@ -259,6 +362,11 @@ test('Native modules enforce Device Admin result, precision tamper/browser guard
   const engineKt = fs.readFileSync(path.join(nativeDir, 'BlockerEngine.kt'), 'utf8');
   assert.ok(engineKt.includes('.fb_guard_vault'), 'Hidden guard vault must persist daily usage floor & locked rules across uninstall/reinstall');
   assert.ok(engineKt.includes('onPackageRemoved') && engineKt.includes('onPackageAdded'), 'BlockerEngine must handle package remove/reinstall lifecycle');
+  assert.ok(engineKt.includes('applyPenaltyLocked') && engineKt.includes('computeLevelForXp'), 'BlockerEngine must implement native XP penalty & demotion engine');
+  assert.ok(engineKt.includes('mutedNotificationPackages') && engineKt.includes('shouldBlockNotification'), 'BlockerEngine must enforce per-app irreversible notification blocking');
+  assert.ok(engineKt.includes('COINS_PER_EXTRA_MINUTE = 3') && engineKt.includes('redeemGoldCoinsForExtraMinute'), 'BlockerEngine must enforce 3 Gold Coins = +1 extra minute');
+  assert.ok(notifKt.includes('shouldBlockNotification'), 'NotificationListener must use BlockerEngine.shouldBlockNotification');
+  assert.ok(alarmSvcKt.includes('INITIAL_CONTINUOUS_RING_MS') && alarmSvcKt.includes('TOTAL_AUTO_STOP_MS'), 'AlarmRingingService must enforce 5m continuous -> 30m snooze/burst -> auto-stop');
   assert.ok(catalogKt.includes('EDUCATIONAL_ALLOWLIST_DOMAINS'), 'Educational sites allowlist must exist');
   assert.ok(updaterKt.includes('checkAndPrepareAutoUpdateAsync'), 'Auto-update background worker must exist');
   assert.ok(updaterKt.includes('MAX_VERSION_GRACE_MS'), 'Updater must enforce 14-day old-version expiry');
@@ -281,6 +389,7 @@ test('UI screens contain zero raw emojis as UI chrome and complete light/dark th
     'components/RestrictedSettingsGuideModal.tsx',
     'components/SetupWizardModal.tsx',
     'components/MandatoryUpdateGate.tsx',
+    'components/ui/ToggleSwitch.tsx',
   ];
   const emojiRegex = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
   for (const f of files) {

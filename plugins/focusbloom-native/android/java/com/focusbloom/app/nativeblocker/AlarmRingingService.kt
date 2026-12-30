@@ -28,17 +28,17 @@ import kotlin.math.ceil
 import kotlin.math.min
 
 /**
- * AlarmRingingService — Direct-Boot-Aware Unstoppable Student Alarm Service (`mediaPlayback`).
+ * AlarmRingingService — Direct-Boot-Aware Unstoppable Student Alarm Service (`specialUse`).
  *
  * Anti-Bypass Guarantees:
  * 1. Uses `AudioAttributes.USAGE_ALARM` (plays even on Silent / Vibrate / Do Not Disturb).
- * 2. Escalates `STREAM_ALARM` volume step-by-step every 8 seconds up to 100% max volume!
+ * 2. Escalates `STREAM_ALARM` volume step-by-step up to 100% max volume.
  * 3. Re-asserts current required alarm volume every 1.5s so pressing hardware Volume Down
  *    cannot mute the alarm.
  * 4. For Study Presence Check-In pings, plays a gentle chime during the 60s grace window,
- *    then automatically escalates into the full study reminder alarm if ignored!
- * 5. Persists across phone power-off / reboot via `StudentAlarmEngine` Device-Protected Storage
- *    and immediately resumes ringing on `LOCKED_BOOT_COMPLETED` / `BOOT_COMPLETED`.
+ *    then automatically escalates into the full study reminder alarm if ignored.
+ * 5. Enforces 5m continuous ring -> 30m auto-snooze cycle (5m quiet / 1m loud x 5) -> 35m auto-stop
+ *    using monotonic/trusted time with tiered XP & streak penalties.
  */
 class AlarmRingingService : Service() {
 
@@ -47,6 +47,12 @@ class AlarmRingingService : Service() {
         private const val NOTIFICATION_ID = 4201
         const val ACTION_START = "com.focusbloom.app.ALARM_START"
         const val ACTION_STOP = "com.focusbloom.app.ALARM_STOP"
+        private const val INITIAL_CONTINUOUS_RING_MS = 5 * 60_000L // 5 min continuous ring
+        private const val SNOOZE_WINDOW_MS = 30 * 60_000L // 30 min snooze/ring window (5 cycles x 6m)
+        private const val SNOOZE_QUIET_MS = 5 * 60_000L // 5 min quiet snooze
+        private const val SNOOZE_BURST_MS = 1 * 60_000L // 1 min ring burst
+        private const val CYCLE_MS = SNOOZE_QUIET_MS + SNOOZE_BURST_MS // 6 min per cycle
+        private const val TOTAL_AUTO_STOP_MS = INITIAL_CONTINUOUS_RING_MS + SNOOZE_WINDOW_MS // 35 min total
 
         @Volatile
         var isRunning: Boolean = false
@@ -91,6 +97,16 @@ class AlarmRingingService : Service() {
     private var currentVolumeFraction: Float = 0.45f
     private var alarmSoundStarted: Boolean = false
     private var ticksSinceSoundStarted: Int = 0
+    private var lastSnoozePhase: String = ""
+    private var snoozePenaltyRecordedKey: String = ""
+
+    private fun updateAlarmNotificationText(state: StudentAlarmEngine.RingingState, bodyOverride: String? = null) {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIFICATION_ID, buildFullScreenNotification(state, bodyOverride))
+        } catch (_: Exception) {
+        }
+    }
 
     private val escalationTickRunnable = object : Runnable {
         override fun run() {
@@ -104,26 +120,93 @@ class AlarmRingingService : Service() {
             val sameBoot = state.bootCount == BlockerEngine.getBootCount(this@AlarmRingingService)
             val inStudyGraceWindow = state.kind == "study_ping" && sameBoot && nowElapsed < state.graceEndElapsedMs
 
-            if (!inStudyGraceWindow) {
+            if (inStudyGraceWindow) {
+                // During 60s study-ping grace window: gentle pulse vibration every ~6s
+                if (ticksSinceSoundStarted % 4 == 0) {
+                    vibrateOnce(250L)
+                }
+                ticksSinceSoundStarted++
+                handler.postDelayed(this, 1500L)
+                return
+            }
+
+            // Tamper-proof elapsed time since active audio ringing began (monotonic same-boot / trusted UTC cross-boot)
+            val elapsedAudioMs = StudentAlarmEngine.computeElapsedAudioMs(this@AlarmRingingService, state)
+            val alarmInstanceKey = "${state.alarmId}:${state.startedAtMs}"
+
+            // 1. After 5m continuous + 30m snooze cycles (35m total): stop cleanly & apply abandonment penalty
+            if (elapsedAudioMs >= TOTAL_AUTO_STOP_MS) {
+                if (!state.isTest) {
+                    if (snoozePenaltyRecordedKey != alarmInstanceKey) {
+                        snoozePenaltyRecordedKey = alarmInstanceKey
+                        BlockerEngine.recordAlarmSnoozePenalty(this@AlarmRingingService, alarmInstanceKey, state.kind)
+                    }
+                    BlockerEngine.recordAlarmAbandonedPenalty(this@AlarmRingingService, alarmInstanceKey, state.kind)
+                }
+                StudentAlarmEngine.dismissActiveAlarm(
+                    context = this@AlarmRingingService,
+                    awardXp = false,
+                    completedByUser = false
+                )
+                return
+            }
+
+            // 2. First 5 minutes: continuous escalating ring
+            if (elapsedAudioMs < INITIAL_CONTINUOUS_RING_MS) {
                 if (!alarmSoundStarted) {
+                    if (state.kind == "study_ping" && !state.isTest) {
+                        BlockerEngine.recordMissedStudyPingPenalty(this@AlarmRingingService, state.alarmId)
+                    }
                     currentVolumeFraction = (state.startVolumePercent / 100f).coerceIn(0.35f, 1.0f)
                     startAlarmAudioAndVibration()
                     alarmSoundStarted = true
                     ticksSinceSoundStarted = 0
+                    lastSnoozePhase = "initial_ring"
                 } else {
                     ticksSinceSoundStarted++
-                    // Every ~7.5 seconds (5 ticks * 1.5s), escalate volume +10% up to 100%!
                     if (state.escalatingVolume && ticksSinceSoundStarted % 5 == 0) {
                         currentVolumeFraction = min(1.0f, currentVolumeFraction + 0.10f)
                     }
                     enforceMinimumAlarmVolume()
                 }
             } else {
-                // During 60s study-ping grace window: gentle pulse vibration every ~6s
-                if (ticksSinceSoundStarted % 4 == 0) {
-                    vibrateOnce(250L)
+                // 3. Minutes 5..35: 5-minute silent snooze -> 1-minute loud ring burst (5 cycles = 30 min)
+                if (!state.isTest && snoozePenaltyRecordedKey != alarmInstanceKey) {
+                    snoozePenaltyRecordedKey = alarmInstanceKey
+                    BlockerEngine.recordAlarmSnoozePenalty(this@AlarmRingingService, alarmInstanceKey, state.kind)
                 }
-                ticksSinceSoundStarted++
+                val snoozeOffset = elapsedAudioMs - INITIAL_CONTINUOUS_RING_MS
+                val cycleNum = (snoozeOffset / CYCLE_MS).toInt() + 1 // 1..5
+                val posInCycle = snoozeOffset % CYCLE_MS
+                val inQuietSnooze = posInCycle < SNOOZE_QUIET_MS
+
+                if (inQuietSnooze) {
+                    val phaseKey = "snooze_$cycleNum"
+                    if (alarmSoundStarted || lastSnoozePhase != phaseKey) {
+                        stopAudioAndVibration()
+                        lastSnoozePhase = phaseKey
+                        updateAlarmNotificationText(
+                            state,
+                            "Auto-snoozed ($cycleNum/5) · Next 1m ring soon. Tap to finish mission & avoid −200 XP abandonment penalty."
+                        )
+                    }
+                } else {
+                    val phaseKey = "burst_$cycleNum"
+                    if (!alarmSoundStarted || lastSnoozePhase != phaseKey) {
+                        currentVolumeFraction = if (state.escalatingVolume) 1.0f else (state.startVolumePercent / 100f).coerceIn(0.55f, 1.0f)
+                        startAlarmAudioAndVibration()
+                        alarmSoundStarted = true
+                        ticksSinceSoundStarted = 0
+                        lastSnoozePhase = phaseKey
+                        updateAlarmNotificationText(
+                            state,
+                            "Snooze ring $cycleNum/5 (1 min) · Complete your mission to turn off."
+                        )
+                        launchAlarmScreenIfUnlocked()
+                    } else {
+                        enforceMinimumAlarmVolume()
+                    }
+                }
             }
 
             handler.postDelayed(this, 1500L)
@@ -149,6 +232,10 @@ class AlarmRingingService : Service() {
             return START_NOT_STICKY
         }
 
+        if (intent?.action == ACTION_START) {
+            lastSnoozePhase = ""
+            snoozePenaltyRecordedKey = ""
+        }
         isRunning = true
         acquireWakeLock()
         launchAlarmScreenIfUnlocked()
@@ -173,6 +260,8 @@ class AlarmRingingService : Service() {
         handler.removeCallbacks(escalationTickRunnable)
         stopAudioAndVibration()
         releaseWakeLock()
+        lastSnoozePhase = ""
+        snoozePenaltyRecordedKey = ""
         isRunning = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -202,7 +291,10 @@ class AlarmRingingService : Service() {
         }
     }
 
-    private fun buildFullScreenNotification(state: StudentAlarmEngine.RingingState?): Notification {
+    private fun buildFullScreenNotification(
+        state: StudentAlarmEngine.RingingState?,
+        bodyOverride: String? = null
+    ): Notification {
         val uiIntent = buildAlarmUiIntent()
         val fullScreenPi = PendingIntent.getActivity(
             this,
@@ -212,7 +304,7 @@ class AlarmRingingService : Service() {
         )
 
         val title = state?.label ?: "FocusBloom Alarm"
-        val body = when (state?.kind) {
+        val body = bodyOverride ?: when (state?.kind) {
             "study_ping" -> "Tap now and enter your check-in code before the study alarm escalates."
             else -> "Complete your wake-up mission to turn off the alarm."
         }
@@ -331,10 +423,10 @@ class AlarmRingingService : Service() {
 
     private fun acquireWakeLock() {
         try {
-            if (wakeLock == null) {
+            if (wakeLock?.isHeld != true) {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FocusBloom::AlarmWakeLock").apply {
-                    acquire(15 * 60 * 1000L)
+                    acquire(40 * 60 * 1000L)
                 }
             }
         } catch (_: Exception) {

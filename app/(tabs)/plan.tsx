@@ -21,6 +21,7 @@ import { AppAvatar } from '@/components/ui/AppAvatar';
 import { TimeDurationPicker } from '@/components/ui/TimeDurationPicker';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import {
+  BellIcon,
   CalendarIcon,
   LockIcon,
   MenuIcon,
@@ -35,6 +36,7 @@ import {
   commitNativePlan,
   enableDnsVpn,
   isAndroidNative,
+  openNotificationAccessSettings,
   saveStudentRoutines,
   syncOnlineSocialDomains,
 } from '@/native/FocusNative';
@@ -87,6 +89,9 @@ export default function PlanScreen() {
     existingPlan?.activeDaysOfWeek?.length ? existingPlan.activeDaysOfWeek : [1, 2, 3, 4, 5, 6, 7]
   );
   const [rules, setRules] = useState<Record<string, number>>(existingPlan?.rules ?? {});
+  const [mutedNotifPkgs, setMutedNotifPkgs] = useState<string[]>(
+    existingPlan?.mutedNotificationPackages ?? []
+  );
   const [customDomains, setCustomDomains] = useState<string[]>(existingPlan?.customBlockedDomains ?? []);
   const [domainInput, setDomainInput] = useState('');
 
@@ -115,6 +120,7 @@ export default function PlanScreen() {
       activeDaysOfWeek: existingPlan.activeDaysOfWeek,
       rules: existingPlan.rules,
       customBlockedDomains: existingPlan.customBlockedDomains,
+      mutedNotificationPackages: existingPlan.mutedNotificationPackages || [],
     });
   }, [existingPlan]);
 
@@ -133,6 +139,7 @@ export default function PlanScreen() {
         existingPlan.activeDaysOfWeek.length ? existingPlan.activeDaysOfWeek : [1, 2, 3, 4, 5, 6, 7]
       );
       setRules(existingPlan.rules);
+      setMutedNotifPkgs(existingPlan.mutedNotificationPackages ?? []);
       setCustomDomains(existingPlan.customBlockedDomains);
     }
   }, [committedPlanSyncKey]);
@@ -170,9 +177,14 @@ export default function PlanScreen() {
         limitSec: rules[pkg],
         usedSec: snapshot.usageSecondsToday[pkg] || 0,
         isLockedRule: Boolean(isLocked && existingPlan && pkg in existingPlan.rules),
+        isNotifMuted: mutedNotifPkgs.includes(pkg),
+        isLockedNotifMuted: Boolean(
+          isLocked && existingPlan?.mutedNotificationPackages?.includes(pkg)
+        ),
       }));
   }, [
     rules,
+    mutedNotifPkgs,
     installedByPkg,
     installedApps.length,
     appNamesByPkg,
@@ -214,6 +226,25 @@ export default function PlanScreen() {
     setRules((prev) => ({ ...prev, [pkg]: clampedSec }));
   };
 
+  const handleToggleAppNotifications = (pkg: string, allowNotifications: boolean) => {
+    const lockedMuted = Boolean(
+      isLocked && existingPlan?.mutedNotificationPackages?.includes(pkg)
+    );
+    if (allowNotifications && lockedMuted) {
+      Alert.alert(
+        'Notifications Locked Off',
+        'You chose not to allow notifications from this app while locked. This choice is irreversible until your plan finishes.'
+      );
+      return;
+    }
+    setMutedNotifPkgs((prev) => {
+      if (allowNotifications) {
+        return prev.filter((p) => p !== pkg);
+      }
+      return prev.includes(pkg) ? prev : [...prev, pkg];
+    });
+  };
+
   const handleRemoveApp = (pkg: string) => {
     if (isLocked && existingPlan && pkg in existingPlan.rules) {
       Alert.alert(
@@ -230,6 +261,7 @@ export default function PlanScreen() {
       delete next[pkg];
       return next;
     });
+    setMutedNotifPkgs((prev) => prev.filter((p) => p !== pkg));
   };
 
   const applyAllInstalledSocialApps = (defaultSeconds: number) => {
@@ -384,6 +416,7 @@ export default function PlanScreen() {
         activeDaysOfWeek: activeDays,
         rules,
         customBlockedDomains: customDomains,
+        mutedNotificationPackages: mutedNotifPkgs,
       };
       const res = await commitNativePlan(payload);
       if (!res.success) {
@@ -592,7 +625,8 @@ export default function PlanScreen() {
               const maxLockedSec = getLockedMaxSecondsForApp(item.packageName);
               const maxLockedMins = maxLockedSec !== null ? Math.floor(maxLockedSec / 60) : 24 * 60;
 
-              const canManageRow = !(item.isLockedRule && maxLockedMins === 0);
+              const canAdjustTime = !(item.isLockedRule && maxLockedMins === 0);
+              const canManageRow = canAdjustTime || !item.isLockedNotifMuted;
 
               return (
                 <View
@@ -633,6 +667,7 @@ export default function PlanScreen() {
                             : item.usedSec > 0
                               ? `${formatDurationShort(item.usedSec)} used today`
                               : 'Tap menu to adjust or remove'}
+                          {item.isNotifMuted ? ' · Notifs off' : ''}
                         </Text>
                       </View>
                     </View>
@@ -685,78 +720,127 @@ export default function PlanScreen() {
                     </View>
                   </TouchableOpacity>
 
-                  {/* Per-App Burger Menu Drawer: presets, exact custom picker & remove */}
+                  {/* Per-App Burger Menu Drawer: presets, exact custom picker, notifications toggle & remove */}
                   {isExpanded && canManageRow && (
                     <View style={styles.editorBox}>
-                      <View style={[styles.quickChipsRow, { marginBottom: 12 }]}>
-                        {[0, 15, 30, 60].map((m) => {
-                          const disabledByLock = m > maxLockedMins;
-                          const selected = totalMins === m;
-                          return (
-                            <TouchableOpacity
-                              key={m}
-                              disabled={disabledByLock}
-                              onPress={() => handleUpdateAppSeconds(item.packageName, m * 60)}
-                              style={[
-                                styles.quickChip,
-                                {
-                                  backgroundColor: selected
-                                    ? m === 0
-                                      ? colors.danger
-                                      : colors.primary
-                                    : colors.surfaceAlt,
-                                  opacity: disabledByLock ? 0.35 : 1,
-                                },
-                              ]}
-                            >
-                              <Text
-                                style={[
-                                  styles.quickChipText,
-                                  {
-                                    color: selected
-                                      ? m === 0
-                                        ? colors.onDanger
-                                        : colors.onPrimary
-                                      : colors.textPrimary,
-                                  },
-                                ]}
-                              >
-                                {m === 0 ? 'Block' : `${m}m`}
-                              </Text>
-                            </TouchableOpacity>
-                          );
-                        })}
-                      </View>
+                      {canAdjustTime && (
+                        <>
+                          <View style={[styles.quickChipsRow, { marginBottom: 12 }]}>
+                            {[0, 15, 30, 60].map((m) => {
+                              const disabledByLock = m > maxLockedMins;
+                              const selected = totalMins === m;
+                              return (
+                                <TouchableOpacity
+                                  key={m}
+                                  disabled={disabledByLock}
+                                  onPress={() => handleUpdateAppSeconds(item.packageName, m * 60)}
+                                  style={[
+                                    styles.quickChip,
+                                    {
+                                      backgroundColor: selected
+                                        ? m === 0
+                                          ? colors.danger
+                                          : colors.primary
+                                        : colors.surfaceAlt,
+                                      opacity: disabledByLock ? 0.35 : 1,
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.quickChipText,
+                                      {
+                                        color: selected
+                                          ? m === 0
+                                            ? colors.onDanger
+                                            : colors.onPrimary
+                                          : colors.textPrimary,
+                                      },
+                                    ]}
+                                  >
+                                    {m === 0 ? 'Block' : `${m}m`}
+                                  </Text>
+                                </TouchableOpacity>
+                              );
+                            })}
+                          </View>
 
-                      {/* Type or Roll Exact Hours & Minutes */}
-                      <TimeDurationPicker
-                        compact
-                        fields={[
+                          {/* Type or Roll Exact Hours & Minutes */}
+                          <TimeDurationPicker
+                            compact
+                            fields={[
+                              {
+                                key: 'hours',
+                                label: 'Hours / day',
+                                value: hrs,
+                                min: 0,
+                                max: Math.floor(maxLockedMins / 60),
+                              },
+                              {
+                                key: 'minutes',
+                                label: 'Min / day',
+                                value: mins,
+                                min: 0,
+                                max:
+                                  hrs === Math.floor(maxLockedMins / 60)
+                                    ? maxLockedMins % 60
+                                    : 59,
+                              },
+                            ]}
+                            onChange={(k, v) => {
+                              const nextH = k === 'hours' ? v : hrs;
+                              const nextM = k === 'minutes' ? v : mins;
+                              const nextTotalMins = Math.min(maxLockedMins, nextH * 60 + nextM);
+                              handleUpdateAppSeconds(item.packageName, nextTotalMins * 60);
+                            }}
+                          />
+                        </>
+                      )}
+
+                      {/* Per-App Notification Toggle (One-Way Irreversible Off Once Locked) */}
+                      <View
+                        style={[
+                          styles.rowBetween,
                           {
-                            key: 'hours',
-                            label: 'Hours / day',
-                            value: hrs,
-                            min: 0,
-                            max: Math.floor(maxLockedMins / 60),
-                          },
-                          {
-                            key: 'minutes',
-                            label: 'Min / day',
-                            value: mins,
-                            min: 0,
-                            max:
-                              hrs === Math.floor(maxLockedMins / 60)
-                                ? maxLockedMins % 60
-                                : 59,
+                            marginTop: canAdjustTime ? 12 : 2,
+                            paddingVertical: 10,
+                            paddingHorizontal: 10,
+                            borderRadius: 12,
+                            backgroundColor: colors.surfaceAlt,
                           },
                         ]}
-                        onChange={(k, v) => {
-                          const nextH = k === 'hours' ? v : hrs;
-                          const nextM = k === 'minutes' ? v : mins;
-                          const nextTotalMins = Math.min(maxLockedMins, nextH * 60 + nextM);
-                          handleUpdateAppSeconds(item.packageName, nextTotalMins * 60);
-                        }}
-                      />
+                      >
+                        <View style={[styles.rowStart, { flex: 1, marginRight: 10 }]}>
+                          <BellIcon
+                            size={16}
+                            color={item.isNotifMuted ? colors.dangerText : colors.primaryText}
+                          />
+                          <View style={{ flex: 1 }}>
+                            <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
+                              Allow notifications
+                            </Text>
+                            <Text style={[styles.microSub, { color: colors.textSecondary }]}>
+                              {item.isLockedNotifMuted
+                                ? 'Locked off until plan ends (irreversible).'
+                                : item.isNotifMuted
+                                  ? isLocked
+                                    ? 'Pending · Hold "Apply Tighter Rules" below to lock notifications off.'
+                                    : 'Muted · Turning off becomes irreversible once locked.'
+                                  : isLocked
+                                    ? 'Allowed · You can still turn this off (irreversible once saved).'
+                                    : 'Allowed · Turn off to block notifications from this app.'}
+                            </Text>
+                          </View>
+                        </View>
+                        <ToggleSwitch
+                          value={!item.isNotifMuted}
+                          disabled={item.isLockedNotifMuted}
+                          onValueChange={(allow) =>
+                            handleToggleAppNotifications(item.packageName, allow)
+                          }
+                          accessibilityLabel={`Allow notifications for ${item.name}`}
+                        />
+                      </View>
 
                       {!item.isLockedRule && (
                         <TouchableOpacity
@@ -791,6 +875,30 @@ export default function PlanScreen() {
                 </View>
               );
             })}
+          </Card>
+        )}
+
+        {mutedNotifPkgs.length > 0 && !permissions.notificationAccess && (
+          <Card variant="accent" padding="md" style={styles.gap}>
+            <View style={styles.rowBetween}>
+              <View style={{ flex: 1, marginRight: 10 }}>
+                <Text style={[styles.bodyMedium, { color: colors.primaryText }]}>
+                  Enable Notification Access
+                </Text>
+                <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 2 }]}>
+                  Required to silence notifications from the {mutedNotifPkgs.length}{' '}
+                  {mutedNotifPkgs.length === 1 ? 'app' : 'apps'} you toggled off.
+                </Text>
+              </View>
+              <Button
+                title="Allow"
+                size="sm"
+                onPress={async () => {
+                  await openNotificationAccessSettings();
+                  await refreshPermissions();
+                }}
+              />
+            </View>
           </Card>
         )}
 

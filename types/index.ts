@@ -13,6 +13,7 @@ export interface CommitmentPlan {
   activeDaysOfWeek: number[]; // 1=Sun..7=Sat
   rules: Record<string, number>; // packageName -> dailyLimitSeconds (0 = fully blocked)
   customBlockedDomains: string[];
+  mutedNotificationPackages?: string[];
 }
 
 export interface ActiveFocusSession {
@@ -22,7 +23,19 @@ export interface ActiveFocusSession {
   remainingSeconds: number;
 }
 
+export type PenaltySeverity = 'reward' | 'minor' | 'moderate' | 'severe' | 'critical';
+
 export interface XpEvent {
+  id: string;
+  amount: number;
+  label: string;
+  date: string;
+  timestamp: number;
+  category?: 'reward' | 'penalty';
+  severity?: PenaltySeverity;
+}
+
+export interface CoinEvent {
   id: string;
   amount: number;
   label: string;
@@ -34,6 +47,26 @@ export interface NativeSnapshot {
   logicalDayKey: string;
   clockTampered: boolean;
   totalXp: number;
+  peakXp?: number;
+  peakLevel?: number;
+  goldCoins?: number;
+  goldCoinsEarnedTotal?: number;
+  goldCoinsSpentTotal?: number;
+  coinHistory?: CoinEvent[];
+  bonusSecondsToday?: Record<string, number>;
+  coinRedemptionsToday?: Record<string, number>;
+  xpGainedToday?: number;
+  xpLostToday?: number;
+  xpLostTotal?: number;
+  penaltiesToday?: number;
+  penaltiesTotal?: number;
+  focusMinutesToday?: number;
+  strictSessionsToday?: number;
+  strictSessionsTotal?: number;
+  lastDemotionFromLevel?: number;
+  lastDemotionToLevel?: number;
+  lastDemotionAtMs?: number;
+  comebacksCompleted?: number;
   cleanStreakDays: number;
   bestStreakDays: number;
   streakFreezeTokens: number;

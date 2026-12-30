@@ -29,10 +29,14 @@ import {
   DownloadIcon,
   ChevronRightIcon,
   AlertIcon,
+  TrophyIcon,
 } from '@/components/icons/Icons';
 import { useStore } from '@/store';
 import {
   DEFAULT_SOCIAL_APPS,
+  GOLD_COIN_EXCHANGE_COST,
+  computeDemotionStatus,
+  computeDisciplineGrade,
   computeLevelFromXp,
   computePlanProgress,
   computeShieldLevel,
@@ -41,10 +45,12 @@ import {
   formatDurationShort,
   formatMinutesLabel,
   getBotanicalRank,
+  getStreakMultiplier,
 } from '@/utils/progression';
 import {
   downloadAndInstallUpdate,
   openInstallUnknownAppsSettings,
+  redeemGoldCoinsForExtraMinute,
   startFocusSessionSeconds,
   triggerAutoUpdateCheckAndInstall,
 } from '@/native/FocusNative';
@@ -86,12 +92,37 @@ export default function HomeScreen() {
   const shield = computeShieldLevel(permissions);
   const rank = getBotanicalRank(snapshot.totalXp);
   const levelInfo = computeLevelFromXp(snapshot.totalXp);
+  const gradeInfo = useMemo(() => computeDisciplineGrade(snapshot), [snapshot]);
+  const demotion = useMemo(() => computeDemotionStatus(snapshot), [snapshot]);
+  const multiplier = getStreakMultiplier(snapshot.cleanStreakDays);
+  const goldCoins = snapshot.goldCoins || 0;
   const plan = snapshot.plan;
   const isLocked = Boolean(plan?.isLocked && plan.remainingCommitmentMs > 0);
   const planProgress = useMemo(() => {
     if (!plan || !isLocked) return null;
     return computePlanProgress(plan.durationDays, plan.remainingCommitmentMs);
   }, [plan, isLocked]);
+
+  const handleRedeemExtraMinute = (pkg: string, appName: string) => {
+    Alert.alert(
+      `Spend ${GOLD_COIN_EXCHANGE_COST} Gold Coins?`,
+      `Unlock +1 extra minute for ${appName} today. Gold Coins are scarce—you currently have ${goldCoins}.`,
+      [
+        { text: 'Save My Coins', style: 'cancel' },
+        {
+          text: `Use ${GOLD_COIN_EXCHANGE_COST} Coins (+1m)`,
+          onPress: async () => {
+            const res = await redeemGoldCoinsForExtraMinute(pkg);
+            await hydrateFromNative();
+            if (res.success) {
+              Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+            }
+            Alert.alert(res.success ? 'Extra Minute Unlocked' : 'Cannot Redeem', res.message);
+          },
+        },
+      ]
+    );
+  };
 
   const installedByPkg = useMemo(() => {
     const map: Record<string, { name: string; icon: string | null }> = {};
@@ -528,19 +559,39 @@ export default function HomeScreen() {
           </Card>
         )}
 
-        {/* Clean 3-Metric Tonal Glance Strip */}
+        {/* Clean 3-Metric Tonal Glance Strip: Rank/Grade · Streak · Gold Coins */}
         <View style={[styles.metricsRow, styles.gap]}>
           <TouchableOpacity
             activeOpacity={0.8}
             onPress={() => router.navigate('/progress')}
-            style={[styles.metricTile, { backgroundColor: colors.surface }]}
+            style={[
+              styles.metricTile,
+              { backgroundColor: demotion.isBelowPeak ? colors.dangerSoft : colors.surface },
+            ]}
           >
-            <ZapIcon size={16} color={colors.primaryText} />
-            <Text style={[styles.metricValue, { color: colors.textPrimary }]}>
-              Lv.{levelInfo.level}
+            <ZapIcon
+              size={16}
+              color={demotion.isBelowPeak ? colors.dangerText : colors.primaryText}
+            />
+            <Text
+              style={[
+                styles.metricValue,
+                { color: demotion.isBelowPeak ? colors.dangerText : colors.textPrimary },
+              ]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.8}
+            >
+              Lv.{levelInfo.level} · {gradeInfo.grade}
             </Text>
-            <Text style={[styles.metricLabel, { color: colors.textMuted }]} numberOfLines={1}>
-              {rank.name}
+            <Text
+              style={[
+                styles.metricLabel,
+                { color: demotion.isBelowPeak ? colors.dangerText : colors.textMuted },
+              ]}
+              numberOfLines={1}
+            >
+              {demotion.isBelowPeak ? `Reclaim Lv.${demotion.peakLevel}` : rank.league}
             </Text>
           </TouchableOpacity>
 
@@ -550,11 +601,16 @@ export default function HomeScreen() {
             style={[styles.metricTile, { backgroundColor: colors.surface }]}
           >
             <FlameIcon size={16} color={colors.warningText} />
-            <Text style={[styles.metricValue, { color: colors.textPrimary }]}>
+            <Text
+              style={[styles.metricValue, { color: colors.textPrimary }]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.8}
+            >
               {snapshot.cleanStreakDays}d
             </Text>
             <Text style={[styles.metricLabel, { color: colors.textMuted }]} numberOfLines={1}>
-              Clean streak
+              {multiplier.toFixed(1)}x streak
             </Text>
           </TouchableOpacity>
 
@@ -563,12 +619,17 @@ export default function HomeScreen() {
             onPress={() => router.navigate('/progress')}
             style={[styles.metricTile, { backgroundColor: colors.surface }]}
           >
-            <ShieldIcon size={16} color={colors.successText} />
-            <Text style={[styles.metricValue, { color: colors.textPrimary }]}>
-              {snapshot.blockedAttemptsToday}
+            <TrophyIcon size={16} color={colors.warningText} />
+            <Text
+              style={[styles.metricValue, { color: colors.textPrimary }]}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.8}
+            >
+              {goldCoins}
             </Text>
             <Text style={[styles.metricLabel, { color: colors.textMuted }]} numberOfLines={1}>
-              {estimatedSavedMins > 0 ? `~${estimatedSavedMins}m saved` : 'Blocked today'}
+              Gold Coins
             </Text>
           </TouchableOpacity>
         </View>
@@ -613,8 +674,21 @@ export default function HomeScreen() {
           <Card padding="sm" style={styles.gap}>
             {activeRuleEntries.map((item, idx) => {
               const isBlocked = item.limitSec === 0;
-              const progress = isBlocked ? 1 : Math.min(1, item.usedSec / Math.max(1, item.limitSec));
-              const remainingSec = Math.max(0, item.limitSec - item.usedSec);
+              const bonusSec = snapshot.bonusSecondsToday?.[item.packageName] || 0;
+              const effectiveLimitSec = item.limitSec + bonusSec;
+              const progress = isBlocked
+                ? 1
+                : Math.min(1, item.usedSec / Math.max(1, effectiveLimitSec));
+              const remainingSec = Math.max(0, effectiveLimitSec - item.usedSec);
+              const redemptionsUsed = snapshot.coinRedemptionsToday?.[item.packageName] || 0;
+              const canSpendCoins =
+                !isBlocked &&
+                remainingSec === 0 &&
+                !snapshot.activeFocusSession &&
+                !snapshot.clockTampered &&
+                goldCoins >= GOLD_COIN_EXCHANGE_COST &&
+                redemptionsUsed < 5;
+
               return (
                 <View
                   key={item.packageName}
@@ -656,11 +730,36 @@ export default function HomeScreen() {
                         }
                       />
                     </View>
-                    <Text style={[styles.microSub, { color: colors.textMuted }]}>
-                      {isBlocked
-                        ? 'Strictly blocked today'
-                        : `${formatDurationShort(item.usedSec)} used of ${formatMinutesLabel(Math.round(item.limitSec / 60))}`}
-                    </Text>
+                    <View style={[styles.rowBetween, { marginTop: 4 }]}>
+                      <Text
+                        style={[
+                          styles.microSub,
+                          { color: colors.textMuted, marginTop: 0, flex: 1, marginRight: 8 },
+                        ]}
+                      >
+                        {isBlocked
+                          ? 'Strictly blocked today'
+                          : `${formatDurationShort(item.usedSec)} used of ${formatMinutesLabel(Math.round(effectiveLimitSec / 60))}${bonusSec > 0 ? ` (+${Math.round(bonusSec / 60)}m coin)` : ''}`}
+                      </Text>
+                      {canSpendCoins && (
+                        <TouchableOpacity
+                          onPress={() => handleRedeemExtraMinute(item.packageName, item.name)}
+                          activeOpacity={0.75}
+                          hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                          style={{
+                            flexShrink: 0,
+                            paddingHorizontal: 10,
+                            paddingVertical: 6,
+                            borderRadius: 999,
+                            backgroundColor: colors.warningSoft,
+                          }}
+                        >
+                          <Text style={{ fontSize: 11, fontWeight: '700', color: colors.warningText }}>
+                            +1m ({GOLD_COIN_EXCHANGE_COST} Coins)
+                          </Text>
+                        </TouchableOpacity>
+                      )}
+                    </View>
                   </View>
                 </View>
               );
@@ -785,10 +884,11 @@ const styles = StyleSheet.create({
   metricTile: {
     flex: 1,
     borderRadius: 20,
-    padding: 14,
+    paddingVertical: 13,
+    paddingHorizontal: 10,
     gap: 5,
   },
-  metricValue: { fontSize: 20, fontWeight: '700', marginTop: 2 },
+  metricValue: { fontSize: 17, fontWeight: '700', marginTop: 2 },
   metricLabel: { fontSize: 12 },
   quickRow: { flexDirection: 'row', gap: 10 },
   sectionHeader: {
