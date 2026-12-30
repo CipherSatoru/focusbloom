@@ -73,6 +73,11 @@ class StudentAlarmModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
+    fun getStudyPingStatus(promise: Promise) {
+        promise.resolve(StudentAlarmEngine.getStudyPingStatusJson(reactContext))
+    }
+
+    @ReactMethod
     fun configureStudyPing(intervalMinutes: Int, promise: Promise) {
         val ok = StudentAlarmEngine.configureStudyPing(reactContext, intervalMinutes)
         promise.resolve(ok)

@@ -66,7 +66,9 @@ object StudentAlarmEngine {
         val startedAtMs: Long,
         val graceEndElapsedMs: Long,
         val bootCount: Int,
-        val isTest: Boolean
+        val isTest: Boolean,
+        val startedElapsedMs: Long = 0L,
+        val startedTrustedUtcMs: Long = 0L
     )
 
     data class StudentRoutines(
@@ -318,6 +320,24 @@ object StudentAlarmEngine {
 
     // ─── Study Presence Check-In ("Stay Awake Captcha Ping") ───────────
 
+    fun getStudyPingStatusJson(context: Context): String {
+        synchronized(lock) {
+            val prefs = getPrefs(context)
+            val interval = prefs.getInt("study_ping_interval_min", 0)
+            val state = getRingingStateLocked(prefs)
+            val isPingActive = state != null && state.kind == "study_ping"
+            val obj = JSONObject().apply {
+                put("enabled", interval > 0)
+                put("intervalMinutes", if (interval > 0) interval else 15)
+                put("activeChallengeCode", if (isPingActive) state?.captchaCode ?: "" else "")
+                put("challengePending", isPingActive)
+                put("challengeDeadlineMs", if (isPingActive) state?.graceEndElapsedMs ?: 0L else 0L)
+                put("missedCount", prefs.getInt("study_ping_missed_count", 0))
+            }
+            return obj.toString()
+        }
+    }
+
     fun configureStudyPing(context: Context, intervalMinutes: Int): Boolean {
         // Read BlockerEngine BEFORE acquiring StudentAlarmEngine.lock (no deadlock!)
         val activeFocus = BlockerEngine.getActiveFocusSession(context)
@@ -379,6 +399,7 @@ object StudentAlarmEngine {
         // Read BlockerEngine BEFORE acquiring StudentAlarmEngine.lock (no AB-BA deadlock!)
         val hasActiveFocus = BlockerEngine.getActiveFocusSession(context) != null
         val boot = BlockerEngine.getBootCount(context)
+        val trustedUtcNow = BlockerEngine.getTrustedTimeTuple(context).first
 
         val shouldFire = synchronized(lock) {
             val prefs = getPrefs(context)
@@ -423,7 +444,9 @@ object StudentAlarmEngine {
                     startedAtMs = System.currentTimeMillis(),
                     graceEndElapsedMs = nowElapsed + 60_000L,
                     bootCount = boot,
-                    isTest = false
+                    isTest = false,
+                    startedElapsedMs = nowElapsed,
+                    startedTrustedUtcMs = trustedUtcNow
                 )
                 writeRingingStateLocked(prefs, state)
                 prefs.edit()
@@ -446,6 +469,7 @@ object StudentAlarmEngine {
      */
     fun triggerStudyPingNowForTest(context: Context): String? {
         val boot = BlockerEngine.getBootCount(context)
+        val trustedUtcNow = BlockerEngine.getTrustedTimeTuple(context).first
         val code = generateCaptchaCode(5)
         val started = synchronized(lock) {
             val prefs = getPrefs(context)
@@ -467,7 +491,9 @@ object StudentAlarmEngine {
                 startedAtMs = System.currentTimeMillis(),
                 graceEndElapsedMs = nowElapsed + 20_000L,
                 bootCount = boot,
-                isTest = true
+                isTest = true,
+                startedElapsedMs = nowElapsed,
+                startedTrustedUtcMs = trustedUtcNow
             )
             writeRingingStateLocked(prefs, state)
             true
@@ -481,6 +507,7 @@ object StudentAlarmEngine {
 
     fun activateWakeAlarmById(context: Context, alarmId: String, isTest: Boolean = false): Boolean {
         val boot = BlockerEngine.getBootCount(context)
+        val trustedUtcNow = BlockerEngine.getTrustedTimeTuple(context).first
         val activated = synchronized(lock) {
             val prefs = getPrefs(context)
             // B3: Never allow test or secondary trigger to overwrite an already-ringing alarm!
@@ -497,6 +524,7 @@ object StudentAlarmEngine {
                 }
             }
 
+            val nowElapsed = SystemClock.elapsedRealtime()
             val state = RingingState(
                 alarmId = alarm.id,
                 kind = "wake_alarm",
@@ -513,7 +541,9 @@ object StudentAlarmEngine {
                 startedAtMs = System.currentTimeMillis(),
                 graceEndElapsedMs = 0L,
                 bootCount = boot,
-                isTest = isTest
+                isTest = isTest,
+                startedElapsedMs = nowElapsed,
+                startedTrustedUtcMs = trustedUtcNow
             )
             writeRingingStateLocked(prefs, state)
             true
@@ -523,6 +553,30 @@ object StudentAlarmEngine {
             AlarmRingingService.startRinging(context)
         }
         return activated
+    }
+
+    /**
+     * Computes tamper-proof elapsed audio ringing time (excludes study-ping grace window).
+     * Uses pure monotonic `elapsedRealtime()` on the same boot, and `BlockerEngine` trusted UTC
+     * across reboots so manual phone clock shifts can never forge auto-stop or wake-up XP!
+     * Must be called OUTSIDE `StudentAlarmEngine.lock`.
+     */
+    fun computeElapsedAudioMs(context: Context, state: RingingState): Long {
+        val currentBoot = BlockerEngine.getBootCount(context)
+        val sameBoot = state.bootCount == currentBoot
+        if (sameBoot) {
+            val nowElapsed = SystemClock.elapsedRealtime()
+            if (state.kind == "study_ping" && state.graceEndElapsedMs > 0L) {
+                return (nowElapsed - state.graceEndElapsedMs).coerceAtLeast(0L)
+            }
+            if (state.startedElapsedMs > 0L) {
+                return (nowElapsed - state.startedElapsedMs).coerceAtLeast(0L)
+            }
+        }
+        val trustedNow = BlockerEngine.getTrustedTimeTuple(context).first
+        val graceMs = if (state.kind == "study_ping") 60_000L else 0L
+        val baseTrusted = if (state.startedTrustedUtcMs > 0L) state.startedTrustedUtcMs else state.startedAtMs
+        return (trustedNow - (baseTrusted + graceMs)).coerceAtLeast(0L)
     }
 
     fun getRingingState(context: Context): RingingState? {
@@ -535,7 +589,11 @@ object StudentAlarmEngine {
         return getRingingState(context) != null
     }
 
-    fun dismissActiveAlarm(context: Context, awardXp: Boolean = true) {
+    fun dismissActiveAlarm(
+        context: Context,
+        awardXp: Boolean = true,
+        completedByUser: Boolean = true
+    ) {
         val dismissedState = synchronized(lock) {
             val prefs = getPrefs(context)
             val prev = getRingingStateLocked(prefs)
@@ -552,14 +610,40 @@ object StudentAlarmEngine {
         // Dispatch BlockerEngine calls strictly OUTSIDE StudentAlarmEngine.lock (no deadlock!)
         // B4: Test alarms NEVER unlock Morning Routine Lock or award XP!
         if (dismissedState != null && !dismissedState.isTest) {
+            val elapsedAudioMs = computeElapsedAudioMs(context, dismissedState)
+            val alarmInstanceKey = "${dismissedState.alarmId}:${dismissedState.startedAtMs}"
+
+            // Ensure -75 XP snooze penalty is NEVER dodged even if OEM killed AlarmRingingService across reboot!
+            if (elapsedAudioMs >= 5 * 60_000L) {
+                BlockerEngine.recordAlarmSnoozePenalty(context, alarmInstanceKey, dismissedState.kind)
+            }
+
             if (dismissedState.kind == "wake_alarm") {
-                val dayKey = BlockerEngine.getLogicalDayKey(context)
-                markMorningRoutineComplete(context, dayKey)
-                if (awardXp) {
-                    BlockerEngine.awardHabitXp(context, "wake_${dismissedState.alarmId}", "Wake-up mission completed")
+                if (completedByUser) {
+                    val dayKey = BlockerEngine.getLogicalDayKey(context)
+                    markMorningRoutineComplete(context, dayKey)
+                    if (awardXp && elapsedAudioMs < 5 * 60_000L) {
+                        BlockerEngine.awardMissionXp(
+                            context = context,
+                            missionType = "wake_alarm",
+                            missionId = dismissedState.alarmId,
+                            label = "Wake-up alarm mission completed",
+                            amount = 65
+                        )
+                    }
                 }
-            } else if (dismissedState.kind == "study_ping" && awardXp) {
-                BlockerEngine.awardHabitXp(context, "ping_${dismissedState.alarmId}", "Study presence check-in")
+            } else if (dismissedState.kind == "study_ping" && completedByUser && awardXp) {
+                val sameBoot = dismissedState.bootCount == BlockerEngine.getBootCount(context)
+                val answeredOnTime = sameBoot && SystemClock.elapsedRealtime() < dismissedState.graceEndElapsedMs
+                if (answeredOnTime) {
+                    BlockerEngine.awardMissionXp(
+                        context = context,
+                        missionType = "study_ping",
+                        missionId = dismissedState.alarmId,
+                        label = "Study check-in answered on time",
+                        amount = 20
+                    )
+                }
             }
         }
     }
@@ -855,7 +939,9 @@ object StudentAlarmEngine {
                 startedAtMs = obj.optLong("startedAtMs", System.currentTimeMillis()),
                 graceEndElapsedMs = obj.optLong("graceEndElapsedMs", 0L),
                 bootCount = obj.optInt("bootCount", 0),
-                isTest = obj.optBoolean("isTest", false)
+                isTest = obj.optBoolean("isTest", false),
+                startedElapsedMs = obj.optLong("startedElapsedMs", 0L),
+                startedTrustedUtcMs = obj.optLong("startedTrustedUtcMs", 0L)
             )
         } catch (_: Exception) {
             null
@@ -880,6 +966,8 @@ object StudentAlarmEngine {
             put("graceEndElapsedMs", state.graceEndElapsedMs)
             put("bootCount", state.bootCount)
             put("isTest", state.isTest)
+            put("startedElapsedMs", state.startedElapsedMs)
+            put("startedTrustedUtcMs", state.startedTrustedUtcMs)
         }
         prefs.edit().putString("ringing_state_json", obj.toString()).apply()
     }

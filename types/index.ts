@@ -1,28 +1,3 @@
-export type ThemeMode = 'system' | 'light' | 'dark';
-
-export interface PermissionStatus {
-  usageAccess: boolean;
-  accessibility: boolean;
-  overlay: boolean;
-  notificationAccess: boolean;
-  deviceAdmin: boolean;
-  deviceOwner: boolean;
-  batteryOptimizationExempt: boolean;
-  postNotifications: boolean;
-  vpnPrepared: boolean;
-  vpnRunning: boolean;
-  canInstallPackages: boolean;
-  sdkInt: number;
-}
-
-export interface InstalledApp {
-  packageName: string;
-  name: string;
-  icon: string | null;
-  isSocial: boolean;
-  groupId: string;
-}
-
 export interface CommitmentPlan {
   planId: string;
   name: string;
@@ -36,8 +11,9 @@ export interface CommitmentPlan {
   remainingCommitmentMs: number;
   anchoredTzOffsetMs: number;
   activeDaysOfWeek: number[]; // 1=Sun..7=Sat
-  rules: Record<string, number>; // packageName -> dailyLimitSeconds (0 = blocked)
+  rules: Record<string, number>; // packageName -> dailyLimitSeconds (0 = fully blocked)
   customBlockedDomains: string[];
+  mutedNotificationPackages?: string[];
 }
 
 export interface ActiveFocusSession {
@@ -47,7 +23,19 @@ export interface ActiveFocusSession {
   remainingSeconds: number;
 }
 
-export interface XpHistoryItem {
+export type PenaltySeverity = 'reward' | 'minor' | 'moderate' | 'severe' | 'critical';
+
+export interface XpEvent {
+  id: string;
+  amount: number;
+  label: string;
+  date: string;
+  timestamp: number;
+  category?: 'reward' | 'penalty';
+  severity?: PenaltySeverity;
+}
+
+export interface CoinEvent {
   id: string;
   amount: number;
   label: string;
@@ -59,44 +47,103 @@ export interface NativeSnapshot {
   logicalDayKey: string;
   clockTampered: boolean;
   totalXp: number;
+  peakXp?: number;
+  peakLevel?: number;
+  goldCoins?: number;
+  goldCoinsEarnedTotal?: number;
+  goldCoinsSpentTotal?: number;
+  coinHistory?: CoinEvent[];
+  bonusSecondsToday?: Record<string, number>;
+  coinRedemptionsToday?: Record<string, number>;
+  xpGainedToday?: number;
+  xpLostToday?: number;
+  xpLostTotal?: number;
+  penaltiesToday?: number;
+  penaltiesTotal?: number;
+  focusMinutesToday?: number;
+  strictSessionsToday?: number;
+  strictSessionsTotal?: number;
+  lastDemotionFromLevel?: number;
+  lastDemotionToLevel?: number;
+  lastDemotionAtMs?: number;
+  comebacksCompleted?: number;
   cleanStreakDays: number;
   bestStreakDays: number;
+  streakFreezeTokens: number;
   blockedAttemptsToday: number;
   blockedAttemptsTotal: number;
   tamperEventsToday: number;
-  xpHistory: XpHistoryItem[];
+  xpHistory: XpEvent[];
+  claimedQuestIdsToday: string[];
+  onlineDomainCount: number;
+  onlineDomainLastSyncMs: number;
+  onlineDomainSyncEnabled: boolean;
+  onlineDomainSourceName: string;
+  installedAppsVersion?: number;
+  uninstalledGuardedPackages?: string[];
   usageSecondsToday: Record<string, number>;
   plan: CommitmentPlan | null;
   activeFocusSession: ActiveFocusSession | null;
 }
 
-export interface AppUsageRow {
+export interface PermissionStatus {
+  usageAccess: boolean;
+  accessibility: boolean;
+  accessibilityNeedsRebind?: boolean;
+  overlay: boolean;
+  notificationAccess: boolean;
+  deviceAdmin: boolean;
+  deviceOwner: boolean;
+  batteryOptimizationExempt: boolean;
+  postNotifications: boolean;
+  vpnPrepared: boolean;
+  vpnRunning: boolean;
+  canInstallPackages: boolean;
+  sdkInt: number;
+}
+
+export interface InstalledAppInfo {
   packageName: string;
-  appName: string;
-  category: 'social' | 'other';
-  timeSpentMinutes: number;
-  timeSpentSeconds: number;
-  date: string;
+  name: string;
+  icon: string | null;
+  isSocial: boolean;
+  groupId: string;
 }
 
-export interface WeeklySocialDay {
-  date: string;
-  socialMinutes: number;
-  totalMinutes: number;
+export interface DailyAppUsage {
+  packageName: string;
+  name: string;
+  icon: string | null;
+  seconds: number;
+  minutes: number;
 }
 
-export type AlarmMissionType = 'math' | 'typing' | 'qr';
-export type MathDifficulty = 'easy' | 'medium' | 'hard';
-
-export interface StudentAlarm {
+export interface Habit {
   id: string;
+  name: string;
+  completedDates: string[];
+}
+
+export interface ExamCountdown {
+  id: string;
+  title: string;
+  dateIso: string; // YYYY-MM-DD
+}
+
+export type ThemeMode = 'system' | 'light' | 'dark';
+
+export type AlarmMissionType = 'math' | 'typing' | 'qr' | 'captcha';
+export type AlarmDifficulty = 'easy' | 'medium' | 'hard';
+
+export interface WakeAlarm {
+  id: string;
+  label: string;
   hour: number;
   minute: number;
-  daysOfWeek: number[]; // 1=Sun..7=Sat; empty = one-time
-  label: string;
+  daysOfWeek: number[]; // 1=Sun..7=Sat, empty = one-shot
   enabled: boolean;
-  missionType: AlarmMissionType;
-  mathDifficulty: MathDifficulty;
+  missionType: 'math' | 'typing' | 'qr';
+  mathDifficulty: AlarmDifficulty;
   mathCount: number;
   typingPhrase: string;
   qrTargetValue: string;
@@ -106,15 +153,15 @@ export interface StudentAlarm {
 }
 
 export interface RingingAlarmState {
+  active?: boolean;
   alarmId: string;
   kind: 'wake_alarm' | 'study_ping';
   label: string;
-  missionType: 'math' | 'typing' | 'qr' | 'captcha';
-  mathDifficulty: MathDifficulty;
+  missionType: AlarmMissionType;
+  mathDifficulty: AlarmDifficulty;
   mathCount: number;
   typingPhrase: string;
   qrTargetLabel: string;
-  hasQrTarget: boolean;
   captchaCode: string;
   escalatingVolume: boolean;
   startVolumePercent: number;
@@ -125,18 +172,19 @@ export interface RingingAlarmState {
 
 export interface NativeMathQuestion {
   active: boolean;
+  question: string;
   solved: number;
   total: number;
-  question: string;
   isBackup: boolean;
 }
 
-export interface NativeMathResult {
-  correct: boolean;
-  completed: boolean;
-  solved?: number;
-  total?: number;
-  question?: string;
+export interface StudyPingConfig {
+  enabled: boolean;
+  intervalMinutes: number;
+  activeChallengeCode: string;
+  challengePending: boolean;
+  challengeDeadlineMs: number;
+  missedCount: number;
 }
 
 export interface StudentRoutines {
@@ -144,40 +192,76 @@ export interface StudentRoutines {
   bedtimeStartMin: number;
   bedtimeEndMin: number;
   morningLockEnabled: boolean;
-  bedtimeActiveNow: boolean;
-  morningLockActiveNow: boolean;
-}
-
-export interface Habit {
-  id: string;
-  name: string;
-  note: string;
-  completedDates: string[]; // logical day keys
-}
-
-export interface ExamGoal {
-  id: string;
-  title: string;
-  targetDate: string; // YYYY-MM-DD
-  dailyMinutesGoal: number;
+  morningCompletedDayKey?: string;
+  bedtimeActiveNow?: boolean;
+  morningLockActiveNow?: boolean;
 }
 
 export interface UpdateCheckResult {
   checked: boolean;
   updateAvailable: boolean;
+  isRollback?: boolean;
+  mandatoryExpired?: boolean;
+  daysUntilMandatory?: number;
+  requiresManualDowngrade?: boolean;
   currentVersion: string;
-  latestVersion?: string;
-  apkSizeBytes?: number;
-  releaseNotes?: string;
-  hasChecksum?: boolean;
-  blockedByFreeze?: boolean;
-  canInstallPackages?: boolean;
+  latestVersion: string;
+  apkSizeBytes: number;
+  releaseNotes: string;
+  hasChecksum: boolean;
+  frozenByPlan: boolean;
+  canInstallNow: boolean;
   statusMessage: string;
 }
 
+export interface UpdateExpiryStatus {
+  hasPendingUpdate: boolean;
+  expired: boolean;
+  isRollback: boolean;
+  targetVersion: string;
+  targetVersionCode: number;
+  daysRemaining: number;
+  msRemaining: number;
+  currentVersion: string;
+  currentVersionCode: number;
+  canInstallNow: boolean;
+}
+
+export interface AutoUpdateStatus {
+  autoUpdateEnabled: boolean;
+  hasReadyApk: boolean;
+  readyVersionName: string;
+  readyVersionCode: number;
+}
+
 export interface UpdateDownloadProgress {
+  active?: boolean;
   progress: number;
   downloadedBytes: number;
   totalBytes: number;
-  stage: 'downloading' | 'verifying' | 'installing';
+  stage: 'idle' | 'downloading' | 'verifying' | 'installing' | 'ready' | 'error' | string;
+  versionName?: string;
+  versionCode?: number;
+  isRollback?: boolean;
+  errorMessage?: string;
+}
+
+export interface DailyQuestItem {
+  id: string;
+  title: string;
+  description: string;
+  xpReward: number;
+  progress: number;
+  target: number;
+  completed: boolean;
+  claimed: boolean;
+}
+
+export interface AchievementBadge {
+  id: string;
+  title: string;
+  description: string;
+  tier: 'bronze' | 'silver' | 'gold' | 'emerald';
+  unlocked: boolean;
+  progressLabel: string;
 }

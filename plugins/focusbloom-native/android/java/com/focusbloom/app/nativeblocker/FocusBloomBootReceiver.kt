@@ -30,6 +30,7 @@ class FocusBloomBootReceiver : BroadcastReceiver() {
             ACTION_WATCHDOG_HEARTBEAT -> {
                 if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
                     BlockerEngine.revokeSelfUpdateWindow(context)
+                    AppUpdaterModule.cancelUpdateReadyNotificationStatic(context)
                 }
                 BlockerEngine.reconcileTimeAndRollover(context)
                 BlockerEngine.triggerAsyncNetworkTimeCheck(context)
@@ -55,20 +56,18 @@ class FocusBloomBootReceiver : BroadcastReceiver() {
                 BlockerEngine.triggerAsyncNetworkTimeCheck(context)
             }
 
-            Intent.ACTION_PACKAGE_ADDED -> {
+            Intent.ACTION_PACKAGE_REMOVED,
+            Intent.ACTION_PACKAGE_FULLY_REMOVED -> {
+                val removedPkg = intent.data?.schemeSpecificPart ?: return
+                val replacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
+                BlockerEngine.onPackageRemoved(context, removedPkg, replacing)
+            }
+
+            Intent.ACTION_PACKAGE_ADDED,
+            Intent.ACTION_PACKAGE_REPLACED -> {
                 val addedPkg = intent.data?.schemeSpecificPart ?: return
-                val plan = BlockerEngine.getPlan(context) ?: return
-                if (plan.isLocked && plan.blockAllSocial) {
-                    val label = try {
-                        val ai = context.packageManager.getApplicationInfo(addedPkg, 0)
-                        context.packageManager.getApplicationLabel(ai)?.toString()
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (SocialCatalog.matchesSocialHeuristic(addedPkg, label)) {
-                        FocusBloomDeviceAdmin.suspendPackageIfOwner(context, addedPkg)
-                    }
-                }
+                val replacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
+                BlockerEngine.onPackageAdded(context, addedPkg, replacing)
             }
         }
     }

@@ -242,6 +242,10 @@ object SocialCatalog {
             lowerPkg.startsWith("com.sec.android.app.sbrowser.webapk") ||
             lowerPkg.contains(".twa.")
 
+        if (isWebApk && (lowerLabel == "x" || lowerLabel == "x (twitter)")) {
+            return true
+        }
+
         for (entry in ENTRIES) {
             for (kw in entry.labelKeywords) {
                 if (lowerPkg.contains(kw)) return true
@@ -283,8 +287,69 @@ object SocialCatalog {
         return normalizeHost(authority)
     }
 
+    /** Study & educational domains that FocusBloom will NEVER block */
+    val EDUCATIONAL_ALLOWLIST_DOMAINS: Set<String> = setOf(
+        "wikipedia.org",
+        "wikimedia.org",
+        "wiktionary.org",
+        "khanacademy.org",
+        "scholar.google.com",
+        "docs.google.com",
+        "drive.google.com",
+        "classroom.google.com",
+        "meet.google.com",
+        "calendar.google.com",
+        "mail.google.com",
+        "books.google.com",
+        "translate.google.com",
+        "github.com",
+        "raw.githubusercontent.com",
+        "stackoverflow.com",
+        "stackexchange.com",
+        "coursera.org",
+        "edx.org",
+        "udemy.com",
+        "quizlet.com",
+        "wolframalpha.com",
+        "arxiv.org",
+        "ncbi.nlm.nih.gov",
+        "britannica.com",
+        "notion.so",
+        "canvas.instructure.com",
+        "moodle.org",
+        "duolingo.com",
+        "overleaf.com",
+        "desmos.com",
+        "geogebra.org",
+        "mit.edu",
+        "stanford.edu",
+        "harvard.edu",
+        "developer.android.com",
+        "developer.mozilla.org"
+    )
+
+    private val EDU_CCTLD_REGEX = Regex("\\.(edu|ac)\\.[a-z]{2}$")
+
+    fun isEducationalAllowedHost(rawHost: String): Boolean {
+        val host = normalizeHost(rawHost)
+        if (host.isEmpty()) return false
+        if (host.endsWith(".edu") || EDU_CCTLD_REGEX.containsMatchIn(host)) {
+            return true
+        }
+        return EDUCATIONAL_ALLOWLIST_DOMAINS.any { allowed ->
+            host == allowed || host.endsWith(".$allowed")
+        }
+    }
+
     fun normalizeHost(host: String): String {
-        var h = host.trim().lowercase(Locale.ROOT).trimEnd('.')
+        var h = host.trim().lowercase(Locale.ROOT)
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore('/')
+            .substringBefore('?')
+            .substringBefore('#')
+            .substringBefore(':')
+            .trimEnd('.')
         val prefixes = listOf("www.", "m.", "mobile.", "touch.", "web.")
         for (p in prefixes) {
             if (h.startsWith(p) && h.length > p.length + 3) {
@@ -296,21 +361,23 @@ object SocialCatalog {
     }
 
     /**
-     * Strict domain match: exact host OR subdomain (.domain).
-     * Never matches query strings or substring false positives.
+     * Fast O(1) strict domain match: exact host OR parent suffix (.domain).
+     * Never matches query strings, substring false positives, or educational sites.
      */
     fun matchesBlockedDomain(rawHostOrUrl: String, blockedDomains: Set<String>): String? {
+        if (blockedDomains.isEmpty()) return null
         val trimmed = rawHostOrUrl.trim()
         if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return null
         val host = extractHostFromUrlBarText(trimmed) ?: normalizeHost(trimmed)
         if (host.isEmpty() || !host.contains('.')) return null
+        if (isEducationalAllowedHost(host)) return null
 
-        for (rawBlocked in blockedDomains) {
-            val blocked = normalizeHost(rawBlocked)
-            if (blocked.isEmpty()) continue
-            if (host == blocked || host.endsWith(".$blocked")) {
-                return blocked
-            }
+        if (blockedDomains.contains(host)) return host
+        var dotIdx = host.indexOf('.')
+        while (dotIdx != -1) {
+            val parent = host.substring(dotIdx + 1)
+            if (blockedDomains.contains(parent)) return parent
+            dotIdx = host.indexOf('.', dotIdx + 1)
         }
         return null
     }

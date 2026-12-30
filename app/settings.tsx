@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -15,22 +15,27 @@ import { Header } from '@/components/Header';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { ProgressBar } from '@/components/ui/ProgressBar';
+import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import {
-  CheckIcon,
-  ChevronLeftIcon,
-  DownloadIcon,
-  LockIcon,
   ShieldIcon,
+  CheckIcon,
+  DownloadIcon,
+  GlobeIcon,
+  ChevronDownIcon,
+  LockIcon,
 } from '@/components/icons/Icons';
-import { useStore } from '@/store';
+import { hasAllCoreProtections, useStore } from '@/store';
 import {
   clearDeviceOwner,
+  deactivateDeviceAdmin,
   disableDnsVpn,
   downloadAndInstallUpdate,
   enableDnsVpn,
   getCurrentAppVersion,
   openAccessibilitySettings,
   openAppInfoSettings,
+  openDeviceAdminSettings,
+  openExactAlarmSettings,
   openInstallUnknownAppsSettings,
   openNotificationAccessSettings,
   openOverlaySettings,
@@ -38,524 +43,562 @@ import {
   requestBatteryOptimizationExemption,
   requestDeviceAdmin,
   requestPostNotificationsPermission,
-  subscribeUpdateProgress,
+  setAutoUpdateEnabled,
+  setOnlineSocialSyncEnabled,
+  syncOnlineSocialDomains,
+  triggerAutoUpdateCheckAndInstall,
 } from '@/native/FocusNative';
-import { ThemeMode, UpdateDownloadProgress } from '@/types';
-import { computeShieldLevel, formatBytes } from '@/utils/progression';
+import { computeShieldLevel } from '@/utils/progression';
 
-const ADB_DEVICE_OWNER_CMD =
+const ADB_COMMAND =
   'adb shell dpm set-device-owner com.focusbloom.app/com.focusbloom.app.nativeblocker.FocusBloomDeviceAdmin';
 
 export default function SettingsScreen() {
+  const { colors, theme } = useTheme();
   const router = useRouter();
-  const { colors, theme, themeMode, setThemeMode } = useTheme();
-
   const permissions = useStore((s) => s.permissions);
+  const canScheduleExactAlarms = useStore((s) => s.canScheduleExactAlarms);
   const snapshot = useStore((s) => s.snapshot);
   const updateInfo = useStore((s) => s.updateInfo);
+  const updateExpiry = useStore((s) => s.updateExpiry);
+  const autoUpdateStatus = useStore((s) => s.autoUpdateStatus);
+  const updateDownload = useStore((s) => s.updateDownload);
+  const setUpdateDownload = useStore((s) => s.setUpdateDownload);
   const refreshPermissions = useStore((s) => s.refreshPermissions);
-  const runUpdateCheck = useStore((s) => s.runUpdateCheck);
+  const checkUpdates = useStore((s) => s.checkUpdates);
+  const hydrateFromNative = useStore((s) => s.hydrateFromNative);
+  const setGuideModalOpen = useStore((s) => s.setGuideModalOpen);
+  const openSetupWizard = useStore((s) => s.openSetupWizard);
 
-  const [showAdvancedPcMode, setShowAdvancedPcMode] = useState(false);
-  const [appVersion, setAppVersion] = useState('2.0.0');
+  const [versionText, setVersionText] = useState('2.4.0');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [installingUpdate, setInstallingUpdate] = useState(false);
-  const [downloadProgress, setDownloadProgress] = useState<UpdateDownloadProgress | null>(null);
-  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [launchingUpdate, setLaunchingUpdate] = useState(false);
+  const [syncingDomains, setSyncingDomains] = useState(false);
+  const [showExtraShields, setShowExtraShields] = useState(false);
+  const [showComputerProof, setShowComputerProof] = useState(false);
 
-  const shield = useMemo(() => computeShieldLevel(permissions), [permissions]);
-  const isLocked = Boolean(
-    snapshot.plan?.isLocked && (snapshot.plan?.remainingCommitmentMs ?? 0) > 0
+  const shield = computeShieldLevel(permissions);
+  const isLocked = Boolean(snapshot.plan?.isLocked && snapshot.plan.remainingCommitmentMs > 0);
+  const isDownloadingUpdate = Boolean(
+    updateDownload?.active ||
+      updateDownload?.stage === 'downloading' ||
+      updateDownload?.stage === 'verifying'
   );
 
   useEffect(() => {
-    refreshPermissions();
-    getCurrentAppVersion().then((v) => setAppVersion(v.versionName)).catch(() => {});
-    const unsub = subscribeUpdateProgress((p) => setDownloadProgress(p));
-    return unsub;
+    getCurrentAppVersion().then((v) => setVersionText(v.versionName)).catch(() => {});
   }, []);
 
-  const handleCopyAdb = async () => {
-    await Clipboard.setStringAsync(ADB_DEVICE_OWNER_CMD);
-    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-    Alert.alert('Command Copied', 'Paste this into your computer terminal while your phone is connected via USB.');
-  };
-
-  const handleRemoveDeviceOwner = () => {
-    if (isLocked) {
+  const handleRequestDeviceAdmin = async () => {
+    const active = await requestDeviceAdmin();
+    await refreshPermissions();
+    if (!active) {
       Alert.alert(
-        'Plan Locked',
-        'Computer-Proof Mode can only be removed after your active commitment finishes.'
-      );
-      return;
-    }
-    Alert.alert(
-      'Remove Computer-Proof Mode?',
-      'After removing this, FocusBloom can be uninstalled normally like any standard app.',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Remove',
-          style: 'destructive',
-          onPress: async () => {
-            const res = await clearDeviceOwner();
-            await refreshPermissions();
-            Alert.alert(res.success ? 'Removed' : 'Notice', res.message);
+        'Grey Out Uninstall Button',
+        'To disable Android’s Uninstall button for FocusBloom while locked, tap "Activate this device admin app". If your phone did not open the prompt, tap "Open Device Admin Settings" below and enable FocusBloom Uninstall Guard.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Open Device Admin Settings',
+            onPress: async () => {
+              await openDeviceAdminSettings();
+              await refreshPermissions();
+            },
           },
-        },
-      ]
-    );
-  };
-
-  const handleCheckUpdate = async () => {
-    setCheckingUpdate(true);
-    setUpdateError(null);
-    try {
-      await runUpdateCheck();
-    } finally {
-      setCheckingUpdate(false);
+        ]
+      );
     }
   };
 
-  const handleDownloadAndInstall = async () => {
-    setInstallingUpdate(true);
-    setUpdateError(null);
-    setDownloadProgress({ progress: 0, downloadedBytes: 0, totalBytes: 0, stage: 'downloading' });
+  const handleDeactivateDeviceAdmin = async () => {
+    const res = await deactivateDeviceAdmin();
+    await refreshPermissions();
+    Alert.alert(res.success ? 'Uninstall Guard Off' : 'Locked Plan', res.message);
+  };
+
+  const handleToggleOnlineSync = async (enabled: boolean) => {
+    const prev = useStore.getState().snapshot.onlineDomainSyncEnabled;
+    useStore.setState((s) => ({
+      snapshot: { ...s.snapshot, onlineDomainSyncEnabled: enabled },
+    }));
+    const ok = await setOnlineSocialSyncEnabled(enabled);
+    if (!ok) {
+      useStore.setState((s) => ({
+        snapshot: { ...s.snapshot, onlineDomainSyncEnabled: prev },
+      }));
+    }
+  };
+
+  const handleToggleAutoUpdate = async (enabled: boolean) => {
+    const prev = useStore.getState().autoUpdateStatus.autoUpdateEnabled;
+    useStore.setState((s) => ({
+      autoUpdateStatus: { ...s.autoUpdateStatus, autoUpdateEnabled: enabled },
+    }));
+    const ok = await setAutoUpdateEnabled(enabled);
+    if (!ok) {
+      useStore.setState((s) => ({
+        autoUpdateStatus: { ...s.autoUpdateStatus, autoUpdateEnabled: prev },
+      }));
+    }
+  };
+
+  const handleInstallReadyOrDownload = async () => {
+    if (isDownloadingUpdate) return;
+    setLaunchingUpdate(true);
     try {
+      if (autoUpdateStatus.hasReadyApk) {
+        const autoRes = await triggerAutoUpdateCheckAndInstall();
+        if (autoRes.needsInstallPermission) {
+          Alert.alert(
+            'Allow App Installs',
+            'Enable "Allow from this source" for FocusBloom, then tap Install again.',
+            [
+              { text: 'Cancel', style: 'cancel' },
+              { text: 'Open Settings', onPress: () => openInstallUnknownAppsSettings() },
+            ]
+          );
+          return;
+        }
+        if (autoRes.prompted) return;
+      }
+
+      if (!updateInfo?.updateAvailable || !updateInfo?.checked) {
+        await checkUpdates(false);
+      }
+
       const res = await downloadAndInstallUpdate();
       if (res.needsInstallPermission) {
-        setDownloadProgress(null);
         Alert.alert(
-          'Allow Installing Updates',
-          'Android needs one quick switch turned on so FocusBloom can install verified updates directly.',
+          'Allow App Installs',
+          res.message,
           [
             { text: 'Cancel', style: 'cancel' },
-            {
-              text: 'Open Setting',
-              onPress: () => {
-                openInstallUnknownAppsSettings();
-              },
-            },
+            { text: 'Open Settings', onPress: () => openInstallUnknownAppsSettings() },
           ]
         );
       } else if (!res.success) {
-        setDownloadProgress(null);
-        setUpdateError(res.message);
+        setUpdateDownload(null);
+        Alert.alert('Update Notice', res.message);
       }
     } finally {
-      setInstallingUpdate(false);
+      setLaunchingUpdate(false);
     }
   };
 
-  const renderStepRow = (item: {
-    title: string;
-    description: string;
-    nextHint: string;
-    done: boolean;
-    onPress: () => void;
-    showRestrictedHelper?: boolean;
-  }) => (
-    <View style={[styles.stepRow, { borderTopColor: colors.border }]}>
-      <View style={styles.rowBetween}>
-        <View style={styles.rowStart}>
-          <View
-            style={[
-              styles.statusDot,
-              {
-                backgroundColor: item.done ? colors.successSoft : colors.surfaceAlt,
-                borderColor: item.done ? colors.success : colors.borderStrong,
-              },
-            ]}
-          >
-            {item.done && <CheckIcon size={13} color={colors.success} />}
-          </View>
-          <View style={styles.flex1}>
-            <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>{item.title}</Text>
-            <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-              {item.description}
-            </Text>
-          </View>
-        </View>
-        {item.done ? (
-          <Text style={[styles.caption, { color: colors.success, fontWeight: '600' }]}>Active</Text>
+  const handleSyncDomains = async () => {
+    setSyncingDomains(true);
+    try {
+      const res = await syncOnlineSocialDomains();
+      await hydrateFromNative();
+      Alert.alert(res.success ? 'Social Blocklist Updated' : 'Sync Notice', res.message);
+    } finally {
+      setSyncingDomains(false);
+    }
+  };
+
+  const handleCopyAdb = async () => {
+    await Clipboard.setStringAsync(ADB_COMMAND);
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    Alert.alert('Command Copied', 'Paste into your computer terminal while USB debugging is connected.');
+  };
+
+  const renderPermRow = (
+    title: string,
+    description: string,
+    active: boolean,
+    onPress: () => void,
+    actionLabel?: string
+  ) => (
+    <View style={styles.permRow}>
+      <View
+        style={[
+          styles.statusCircle,
+          { backgroundColor: active ? colors.successSoft : colors.surfaceAlt },
+        ]}
+      >
+        {active ? (
+          <CheckIcon size={14} color={colors.successText} />
         ) : (
-          <Button title="Allow" onPress={item.onPress} variant="primary" size="sm" />
+          <LockIcon size={13} color={colors.textMuted} />
         )}
       </View>
-
-      {!item.done && (
-        <Text style={[styles.hintText, { color: colors.textMuted }]}>
-          Next screen: {item.nextHint}
-        </Text>
-      )}
-
-      {/* Android 13–15 Sideloaded APK "Restricted Settings" Plain-English Helper */}
-      {!item.done && item.showRestrictedHelper && permissions.sdkInt >= 33 && (
-        <View style={[styles.restrictedBox, { backgroundColor: colors.ochreSoft, borderColor: colors.ochre }]}>
-          <Text style={[styles.caption, { color: colors.ochreText, fontWeight: '600', marginBottom: 4 }]}>
-            See a “Restricted setting” message on Android 13–15?
-          </Text>
-          <Text style={[styles.caption, { color: colors.textSecondary, marginBottom: 8 }]}>
-            Because FocusBloom is installed directly (outside the Play Store), Android locks this switch once for safety. Tap Open App Info below → tap the ⋮ menu at top right (or scroll down on Android 15) → Allow restricted settings, then return here.
-          </Text>
-          <Button
-            title="Open App Info"
-            onPress={() => openAppInfoSettings()}
-            variant="secondary"
-            size="sm"
-            style={{ alignSelf: 'flex-start' }}
-          />
-        </View>
-      )}
+      <View style={{ flex: 1, marginRight: 8 }}>
+        <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>{title}</Text>
+        <Text style={[styles.caption, { color: colors.textSecondary }]}>{description}</Text>
+      </View>
+      <Button
+        title={actionLabel || (active ? 'Active' : 'Allow')}
+        size="sm"
+        variant={active ? 'secondary' : 'primary'}
+        onPress={onPress}
+      />
     </View>
   );
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.background }]}>
       <Header
-        title="Shield & Settings"
-        subtitle={`Protection level: ${shield.label}`}
-        leftAction={
-          <TouchableOpacity
-            onPress={() => router.back()}
-            activeOpacity={0.75}
-            style={[styles.backBtn, { backgroundColor: colors.surface, borderColor: colors.border }]}
-            accessibilityLabel="Back"
-          >
-            <ChevronLeftIcon size={18} color={colors.textPrimary} />
-          </TouchableOpacity>
-        }
+        title="Protection & System"
+        subtitle={`${shield.label} · v${versionText}`}
+        showBack
+        onBack={() => router.back()}
+        menuItems={[
+          {
+            id: 'restricted-guide',
+            label: 'Allow Restricted Settings Guide',
+            subtitle: 'Step-by-step for Android, Samsung & Xiaomi',
+            onPress: () => useStore.getState().setRestrictedGuideOpen(true),
+          },
+          {
+            id: 'guide',
+            label: 'Replay App Guide',
+            onPress: () => setGuideModalOpen(true),
+          },
+          {
+            id: 'app-info',
+            label: 'Open Android App Info',
+            subtitle: 'Jump straight to FocusBloom system page',
+            onPress: () => openAppInfoSettings(),
+          },
+        ]}
       />
 
       <ScrollView
         style={styles.scroll}
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
       >
-        {/* Shield Strength Overview */}
-        <Card variant={shield.label === 'Setup Needed' ? 'danger' : 'primary'} padding="md" style={styles.gap}>
-          <View style={styles.rowBetween}>
-            <View style={styles.rowStart}>
-              <ShieldIcon
-                size={22}
-                color={shield.label === 'Setup Needed' ? colors.dangerText : colors.primaryText}
-              />
-              <View style={styles.flex1}>
-                <Text
-                  style={[
-                    styles.cardTitle,
-                    {
-                      color: shield.label === 'Setup Needed' ? colors.dangerText : colors.primaryText,
-                      fontFamily: theme.typography.heading.fontFamily,
-                    },
-                  ]}
-                >
-                  Shield Strength: {shield.label}
-                </Text>
-                <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-                  Essential {shield.essentialDone}/{shield.essentialTotal} · Extra {shield.extraDone}/{shield.extraTotal}
-                  {permissions.deviceOwner ? ' · Computer-Proof active' : ''}
-                </Text>
-              </View>
-            </View>
-          </View>
-        </Card>
-
-        {/* Stage 1: Essential Shield (3 Steps) */}
-        <Card header="Stage 1 — Essential Shield (3 Steps)" padding="md" style={styles.gap}>
-          <Text style={[styles.caption, { color: colors.textSecondary, marginBottom: 8 }]}>
-            Turn these three on first so FocusBloom can measure daily minutes and block social apps instantly.
-          </Text>
-          {renderStepRow({
-            title: '1. App Time Tracking',
-            description: 'Measures how many minutes you have used each app today (Usage Access).',
-            nextHint: 'Find FocusBloom in the list and turn Allow usage access on.',
-            done: permissions.usageAccess,
-            onPress: () => openUsageAccessSettings(),
-          })}
-          {renderStepRow({
-            title: '2. Focus Shield',
-            description: 'Steps in the second a blocked app, website, or tamper screen opens (Accessibility).',
-            nextHint: 'Tap Installed apps → FocusBloom Shield → Turn on.',
-            done: permissions.accessibility,
-            onPress: () => openAccessibilitySettings(),
-            showRestrictedHelper: true,
-          })}
-          {renderStepRow({
-            title: '3. Lock Screen Overlay',
-            description: 'Displays the calm FocusBloom screen over blocked apps.',
-            nextHint: 'Find FocusBloom and turn Allow display over other apps on.',
-            done: permissions.overlay,
-            onPress: () => openOverlaySettings(),
-          })}
-        </Card>
-
-        {/* Stage 2: Extra Protection (Recommended) */}
-        <Card header="Stage 2 — Extra Protection" padding="md" style={styles.gap}>
-          <Text style={[styles.caption, { color: colors.textSecondary, marginBottom: 8 }]}>
-            Recommended for maximum rigor — prevents impulsive uninstalls, silences notifications, and blocks websites at the network layer.
-          </Text>
-          {renderStepRow({
-            title: '4. Uninstall Guard',
-            description: 'Blocks deleting FocusBloom while your plan is locked (Device Admin — never wipes data).',
-            nextHint: 'Tap Activate on the FocusBloom screen.',
-            done: permissions.deviceAdmin,
-            onPress: () => requestDeviceAdmin(),
-          })}
-          {renderStepRow({
-            title: '5. Notification Silence',
-            description: 'Hides tempting notifications from blocked or time-up social apps.',
-            nextHint: 'Find FocusBloom Notification Silence and turn Allow on.',
-            done: permissions.notificationAccess,
-            onPress: () => openNotificationAccessSettings(),
-            showRestrictedHelper: true,
-          })}
-          {renderStepRow({
-            title: !permissions.postNotifications
-              ? '6. Stay Active in Background (Part 1 of 2)'
-              : '6. Stay Active in Background',
-            description: !permissions.postNotifications
-              ? 'Allow FocusBloom notifications first so shield status and wake-up alarms can alert you.'
-              : 'Stops Android from putting FocusBloom timers and wake-up alarms to sleep.',
-            nextHint: !permissions.postNotifications
-              ? 'Tap Allow on the notifications prompt, then tap Allow once more for battery.'
-              : 'Tap Allow unrestricted battery use.',
-            done: permissions.batteryOptimizationExempt && permissions.postNotifications,
-            onPress: async () => {
-              if (!permissions.postNotifications) {
-                await requestPostNotificationsPermission();
-              } else {
-                await requestBatteryOptimizationExemption();
-              }
-            },
-          })}
-
-          {/* Optional Local DNS Domain Shield */}
-          <View style={[styles.stepRow, { borderTopColor: colors.border }]}>
+        {!hasAllCoreProtections(permissions) && (
+          <Card variant="accent" padding="md" style={styles.gap}>
             <View style={styles.rowBetween}>
-              <View style={styles.flex1}>
-                <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
-                  7. Network Domain Shield (Optional)
+              <View style={{ flex: 1, marginRight: 10 }}>
+                <Text style={[styles.bodyMedium, { color: colors.primaryText }]}>
+                  Use Guided 1-Tap Setup
                 </Text>
                 <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-                  Runs 100% locally on your phone to block social websites even in hidden-bar browsers or WebViews — your traffic never leaves your device.
+                  Automatically opens each exact Android toggle for you and advances step-by-step.
                 </Text>
               </View>
               <Button
-                title={permissions.vpnRunning ? 'Active' : 'Enable'}
-                variant={permissions.vpnRunning ? 'secondary' : 'outline'}
+                title="Start"
                 size="sm"
-                onPress={async () => {
-                  if (permissions.vpnRunning) {
-                    const ok = await disableDnsVpn();
-                    if (!ok) {
-                      Alert.alert('Locked Shield', 'Network Domain Shield is locked by your active plan.');
-                    }
-                  } else {
-                    await enableDnsVpn();
-                  }
-                  await refreshPermissions();
-                }}
+                onPress={() => openSetupWizard('Enable all 5 protections step-by-step.')}
               />
             </View>
-          </View>
-        </Card>
+          </Card>
+        )}
 
-        {/* Optional Advanced Computer-Proof Mode (Collapsed by Default!) */}
+        {/* Core Shields */}
+        <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>CORE SHIELDS (5)</Text>
         <Card padding="md" style={styles.gap}>
-          <TouchableOpacity
-            onPress={() => setShowAdvancedPcMode((v) => !v)}
-            activeOpacity={0.75}
-            style={styles.rowBetween}
-          >
-            <View style={styles.rowStart}>
-              <LockIcon size={18} color={colors.ochreText} />
-              <View style={styles.flex1}>
-                <Text
-                  style={[
-                    styles.cardTitle,
-                    { color: colors.textPrimary, fontFamily: theme.typography.heading.fontFamily },
-                  ]}
-                >
-                  Computer-Proof Mode (Advanced)
-                </Text>
-                <Text style={[styles.caption, { color: colors.textSecondary }]}>
-                  {permissions.deviceOwner
-                    ? 'Active — even USB/ADB, Safe Mode & Work Profiles are locked'
-                    : 'Optional 1-time computer setup for power users'}
-                </Text>
-              </View>
-            </View>
-            <Text style={[styles.caption, { color: colors.primaryText, fontWeight: '600' }]}>
-              {showAdvancedPcMode ? 'Hide' : 'Open'}
-            </Text>
-          </TouchableOpacity>
+          {renderPermRow(
+            'Focus Shield (Accessibility)',
+            permissions.accessibilityNeedsRebind
+              ? 'Paused by Android after stopping the app. Tap Re-enable, then toggle FocusBloom Shield OFF and ON once.'
+              : 'Detects blocked apps and social URLs cleanly without breaking Chrome.',
+            permissions.accessibility,
+            async () => {
+              await openAccessibilitySettings();
+              await refreshPermissions();
+            },
+            permissions.accessibilityNeedsRebind ? 'Re-enable' : undefined
+          )}
+          <View style={[styles.divider, { backgroundColor: colors.border }]} />
+          {renderPermRow(
+            'Usage Access',
+            'Tracks exact daily minutes and powers Background Shield even if Accessibility is paused.',
+            permissions.usageAccess,
+            async () => {
+              await openUsageAccessSettings();
+              await refreshPermissions();
+            }
+          )}
+          <View style={[styles.divider, { backgroundColor: colors.border }]} />
+          {renderPermRow(
+            'Display Over Other Apps',
+            'Shows the calm FocusBloom pause overlay when time is up.',
+            permissions.overlay,
+            async () => {
+              await openOverlaySettings();
+              await refreshPermissions();
+            }
+          )}
+          <View style={[styles.divider, { backgroundColor: colors.border }]} />
+          {renderPermRow(
+            'Keep Running in Background (Battery)',
+            'Stops Android from killing FocusBloom’s timers or wake-up alarms in the background.',
+            permissions.batteryOptimizationExempt,
+            async () => {
+              await requestBatteryOptimizationExemption();
+              await refreshPermissions();
+            }
+          )}
+          <View style={[styles.divider, { backgroundColor: colors.border }]} />
+          {renderPermRow(
+            'Uninstall Guard (Device Admin)',
+            'Greys out FocusBloom’s Uninstall button in Android Settings while locked. Other apps stay uninstallable.',
+            permissions.deviceAdmin,
+            permissions.deviceAdmin ? handleDeactivateDeviceAdmin : handleRequestDeviceAdmin,
+            permissions.deviceAdmin ? (isLocked ? 'Locked' : 'Turn Off') : 'Activate'
+          )}
 
-          {showAdvancedPcMode && (
-            <View style={{ marginTop: 14, gap: 10 }}>
-              <Text style={[styles.bodySmall, { color: colors.textSecondary }]}>
-                Standard permissions stop in-phone bypasses. If you know how to remove blockers using a computer (ADB), Safe Mode, or Work Profiles / Private Space, Device Owner mode locks all of those at the Android OS level until your monthly plan naturally finishes.
+          {(!permissions.accessibility || !permissions.notificationAccess) && (
+            <TouchableOpacity
+              onPress={() => useStore.getState().setRestrictedGuideOpen(true)}
+              style={[styles.restrictedBox, { backgroundColor: colors.warningSoft }]}
+            >
+              <Text style={[styles.bodyMedium, { color: colors.warningText }]}>
+                Accessibility or Notifications greyed out?
               </Text>
-
-              <View style={[styles.restrictedBox, { backgroundColor: colors.ochreSoft, borderColor: colors.ochre }]}>
-                <Text style={[styles.caption, { color: colors.ochreText, fontWeight: '600', marginBottom: 4 }]}>
-                  Before you set this up:
-                </Text>
-                <Text style={[styles.caption, { color: colors.textSecondary }]}>
-                  Android requires temporarily removing Google/work accounts during the one-time USB command (you can sign right back in immediately afterward). Android will also display a small “Managed by FocusBloom” label in Settings.
-                </Text>
-              </View>
-
-              <View style={[styles.codeBox, { backgroundColor: colors.surfaceAlt, borderColor: colors.border }]}>
-                <Text
-                  selectable
-                  style={[
-                    styles.codeText,
-                    { color: colors.textPrimary, fontFamily: theme.typography.mono.fontFamily },
-                  ]}
-                >
-                  {ADB_DEVICE_OWNER_CMD}
-                </Text>
-              </View>
-
-              <View style={{ flexDirection: 'row', gap: 10, flexWrap: 'wrap' }}>
-                <Button title="Copy Command" onPress={handleCopyAdb} variant="secondary" size="sm" />
-                {permissions.deviceOwner && (
-                  <Button
-                    title={isLocked ? 'Locked Until Plan Ends' : 'Remove Computer-Proof Mode'}
-                    onPress={handleRemoveDeviceOwner}
-                    variant="outline"
-                    size="sm"
-                    disabled={isLocked}
-                  />
-                )}
-              </View>
-            </View>
+              <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 2 }]}>
+                Tap here for the step-by-step “Allow Restricted Settings” guide (Android / Tecno / Samsung / Xiaomi) with direct App Info shortcuts.
+              </Text>
+            </TouchableOpacity>
           )}
         </Card>
 
-        {/* In-App Self-Updater */}
-        <Card
-          header="App Updates"
-          headerRight={<DownloadIcon size={17} color={colors.primaryText} />}
-          padding="md"
-          style={styles.gap}
-        >
-          <Text style={[styles.bodySmall, { color: colors.textSecondary, marginBottom: 10 }]}>
-            Installed version: <Text style={{ fontWeight: '600', color: colors.textPrimary }}>v{appVersion}</Text>
-          </Text>
-
-          {updateInfo && (
-            <View
-              style={[
-                styles.updateBox,
-                {
-                  backgroundColor: updateInfo.updateAvailable ? colors.primarySoft : colors.surfaceAlt,
-                  borderColor: updateInfo.updateAvailable ? colors.primary : colors.border,
-                },
-              ]}
-            >
-              <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
-                {updateInfo.updateAvailable
-                  ? `FocusBloom v${updateInfo.latestVersion} available${
-                      updateInfo.apkSizeBytes ? ` · ${formatBytes(updateInfo.apkSizeBytes)}` : ''
-                    }`
-                  : updateInfo.statusMessage}
-              </Text>
-              {updateInfo.updateAvailable && updateInfo.releaseNotes ? (
-                <Text style={[styles.caption, { color: colors.textSecondary, marginTop: 6 }]}>
-                  What’s new: {updateInfo.releaseNotes}
+        {/* Online Social Media Domain List */}
+        <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>ONLINE DOMAIN BLOCKLIST</Text>
+        <Card padding="md" style={styles.gap}>
+          <View style={[styles.rowBetween, { marginBottom: 10 }]}>
+            <View style={[styles.rowStart, { flex: 1, marginRight: 10 }]}>
+              <GlobeIcon size={18} color={colors.primaryText} />
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
+                  Auto-sync social media domains
                 </Text>
-              ) : null}
-              {updateInfo.updateAvailable && updateInfo.hasChecksum && (
-                <Text style={[styles.caption, { color: colors.success, fontWeight: '600', marginTop: 6 }]}>
-                  Verified release checksum ready
+                <Text style={[styles.caption, { color: colors.textSecondary }]}>
+                  {snapshot.onlineDomainCount > 0
+                    ? `${snapshot.onlineDomainCount.toLocaleString()} domains cached from ${snapshot.onlineDomainSourceName}`
+                    : 'Free daily social-only list (Wikipedia, Scholar, Docs, .edu always allowed)'}
                 </Text>
-              )}
-              {updateInfo.blockedByFreeze && (
-                <Text style={[styles.caption, { color: colors.ochreText, marginTop: 6 }]}>
-                  Updates are frozen while your current locked plan has Update Freeze enabled.
-                </Text>
-              )}
+              </View>
             </View>
-          )}
-
-          {downloadProgress && (
-            <View style={{ marginVertical: 10 }}>
-              <Text style={[styles.caption, { color: colors.primaryText, marginBottom: 6 }]}>
-                {downloadProgress.stage === 'downloading'
-                  ? `Downloading update… ${downloadProgress.progress}%`
-                  : downloadProgress.stage === 'verifying'
-                    ? 'Verifying signature and checksum…'
-                    : 'Opening installer…'}
-              </Text>
-              <ProgressBar progress={downloadProgress.progress} height={7} color={colors.primary} />
-            </View>
-          )}
-
-          {updateError && (
-            <Text style={[styles.caption, { color: colors.dangerText, marginBottom: 10 }]}>
-              {updateError}
-            </Text>
-          )}
-
-          <View style={{ flexDirection: 'row', gap: 10, flexWrap: 'wrap', marginTop: 6 }}>
-            <Button
-              title={checkingUpdate ? 'Checking…' : 'Check for Updates'}
-              onPress={handleCheckUpdate}
-              variant="secondary"
-              size="sm"
-              disabled={checkingUpdate || installingUpdate}
+            <ToggleSwitch
+              value={snapshot.onlineDomainSyncEnabled}
+              onValueChange={handleToggleOnlineSync}
+              accessibilityLabel="Auto-sync social media domains"
             />
-            {updateInfo?.updateAvailable && !updateInfo.blockedByFreeze && (
+          </View>
+          <Button
+            title={syncingDomains ? 'Syncing...' : 'Sync Domain List Now'}
+            variant="secondary"
+            size="sm"
+            loading={syncingDomains}
+            onPress={handleSyncDomains}
+            fullWidth
+          />
+        </Card>
+
+        {/* Automatic In-App Self-Updater */}
+        <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>AUTOMATIC APP UPDATES</Text>
+        <Card padding="md" style={styles.gap}>
+          <View style={[styles.rowBetween, { marginBottom: 10 }]}>
+            <View style={[styles.rowStart, { flex: 1, marginRight: 10 }]}>
+              <DownloadIcon size={18} color={colors.primaryText} />
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
+                  Auto-download latest release (incl. rollbacks)
+                </Text>
+                <Text style={[styles.caption, { color: colors.textSecondary }]}>
+                  {updateExpiry?.hasPendingUpdate
+                    ? updateExpiry.isRollback
+                      ? `Current: v${versionText} · Stable rollback v${updateExpiry.targetVersion} ${autoUpdateStatus.hasReadyApk ? 'ready to install' : 'available'} (required within ${updateExpiry.daysRemaining}d).`
+                      : `Current: v${versionText} · v${updateExpiry.targetVersion} ${autoUpdateStatus.hasReadyApk ? 'ready to install' : 'available'} (required within ${updateExpiry.daysRemaining}d).`
+                    : `Current: v${versionText}. Tracks latest release (including rollbacks); old versions expire 14 days after a newer release.`}
+                </Text>
+              </View>
+            </View>
+            <ToggleSwitch
+              value={autoUpdateStatus.autoUpdateEnabled}
+              onValueChange={handleToggleAutoUpdate}
+              accessibilityLabel="Auto-download latest release"
+            />
+          </View>
+
+          {(isDownloadingUpdate || updateDownload?.stage === 'error') && updateDownload && (
+            <View style={{ marginBottom: 12 }}>
+              {isDownloadingUpdate && (
+                <ProgressBar progress={updateDownload.progress / 100} height={7} />
+              )}
+              <Text
+                style={[
+                  styles.caption,
+                  {
+                    color: updateDownload.stage === 'error' ? colors.dangerText : colors.textMuted,
+                    marginTop: 4,
+                  },
+                ]}
+              >
+                {updateDownload.stage === 'error'
+                  ? updateDownload.errorMessage || 'Download interrupted. Tap Download to resume.'
+                  : updateDownload.stage === 'verifying'
+                    ? 'Verifying update security…'
+                    : `Downloading in background… ${Math.round(updateDownload.progress)}% (safe to switch tabs or leave the app)`}
+              </Text>
+            </View>
+          )}
+
+          <View style={styles.rowStart}>
+            <Button
+              title={checkingUpdate ? 'Checking...' : 'Check Now'}
+              variant="outline"
+              size="sm"
+              loading={checkingUpdate}
+              onPress={async () => {
+                setCheckingUpdate(true);
+                try {
+                  const res = await checkUpdates(false);
+                  if (res && !res.updateAvailable) {
+                    Alert.alert('Up to Date', res.statusMessage);
+                  }
+                } finally {
+                  setCheckingUpdate(false);
+                }
+              }}
+              style={{ flex: 1 }}
+            />
+            {(isDownloadingUpdate || autoUpdateStatus.hasReadyApk || updateInfo?.updateAvailable) && (
               <Button
-                title={installingUpdate ? 'Preparing…' : 'Download & Install'}
-                onPress={handleDownloadAndInstall}
-                variant="primary"
+                title={
+                  isDownloadingUpdate
+                    ? `Downloading ${Math.round(updateDownload?.progress || 0)}%`
+                    : autoUpdateStatus.hasReadyApk
+                      ? `Install v${autoUpdateStatus.readyVersionName}`
+                      : updateInfo?.isRollback
+                        ? `Rollback to v${updateInfo.latestVersion}`
+                        : `Download v${updateInfo?.latestVersion}`
+                }
                 size="sm"
-                disabled={installingUpdate}
+                loading={launchingUpdate || isDownloadingUpdate}
+                onPress={handleInstallReadyOrDownload}
+                style={{ flex: 1.3 }}
               />
             )}
           </View>
         </Card>
 
-        {/* Appearance Theme Selector (Synced to Native Block Overlay!) */}
-        <Card header="Appearance" padding="md" style={styles.gap}>
-          <Text style={[styles.caption, { color: colors.textSecondary, marginBottom: 10 }]}>
-            Applies to FocusBloom and the full-screen blocking overlay.
-          </Text>
-          <View style={styles.themeRow}>
-            {(['system', 'light', 'dark'] as ThemeMode[]).map((mode) => {
-              const sel = themeMode === mode;
-              return (
-                <TouchableOpacity
-                  key={mode}
-                  onPress={() => {
-                    Haptics.selectionAsync().catch(() => {});
-                    setThemeMode(mode);
-                  }}
-                  style={[
-                    styles.themeBtn,
-                    {
-                      backgroundColor: sel ? colors.primary : colors.surfaceAlt,
-                      borderColor: sel ? colors.primary : colors.border,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={{
-                      color: sel ? colors.primaryOnFill : colors.textPrimary,
-                      fontSize: 13,
-                      fontWeight: '600',
-                    }}
-                  >
-                    {mode.charAt(0).toUpperCase() + mode.slice(1)}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
+        {/* Collapsible Extra Shields */}
+        <TouchableOpacity
+          onPress={() => setShowExtraShields((v) => !v)}
+          activeOpacity={0.75}
+          style={[styles.accordionHeader, { backgroundColor: colors.surface }]}
+        >
+          <ShieldIcon size={18} color={colors.textSecondary} />
+          <View style={{ flex: 1 }}>
+            <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
+              Extra Shields & Alarms Reliability
+            </Text>
+            <Text style={[styles.caption, { color: colors.textMuted }]}>
+              Notification silence, website shield, alerts & exact alarms
+            </Text>
           </View>
-        </Card>
+          <View style={{ transform: [{ rotate: showExtraShields ? '180deg' : '0deg' }] }}>
+            <ChevronDownIcon size={18} color={colors.textMuted} />
+          </View>
+        </TouchableOpacity>
+
+        {showExtraShields && (
+          <Card padding="md" style={styles.accordionBody}>
+            {renderPermRow(
+              'Silence Blocked Notifications',
+              'Hides notifications from blocked social apps.',
+              permissions.notificationAccess,
+              async () => {
+                await openNotificationAccessSettings();
+                await refreshPermissions();
+              }
+            )}
+            <View style={[styles.divider, { backgroundColor: colors.border }]} />
+            {renderPermRow(
+              'On-Device Website Shield',
+              'Filters blocked social domains locally (study websites stay untouched).',
+              permissions.vpnRunning,
+              async () => {
+                if (permissions.vpnRunning) await disableDnsVpn();
+                else await enableDnsVpn();
+                await refreshPermissions();
+              },
+              permissions.vpnRunning ? 'Running' : 'Enable'
+            )}
+            <View style={[styles.divider, { backgroundColor: colors.border }]} />
+            {renderPermRow(
+              'Protection & Check-In Alerts (Notifications)',
+              'Shows study check-in pings, wake-up alarm banners, and shield status.',
+              permissions.postNotifications,
+              async () => {
+                await requestPostNotificationsPermission();
+                await refreshPermissions();
+              }
+            )}
+            <View style={[styles.divider, { backgroundColor: colors.border }]} />
+            {renderPermRow(
+              'Exact Wake-Up Alarms',
+              'Allows alarms to ring on time even when your phone is asleep.',
+              canScheduleExactAlarms,
+              async () => {
+                await openExactAlarmSettings();
+                await refreshPermissions();
+              }
+            )}
+          </Card>
+        )}
+
+        {/* Collapsible Computer-Proof Mode (Optional · Advanced) */}
+        <TouchableOpacity
+          onPress={() => setShowComputerProof((v) => !v)}
+          activeOpacity={0.75}
+          style={[styles.accordionHeader, { backgroundColor: colors.surface }]}
+        >
+          <LockIcon size={18} color={colors.textSecondary} />
+          <View style={{ flex: 1 }}>
+            <Text style={[styles.bodyMedium, { color: colors.textPrimary }]}>
+              Computer-Proof Mode (Optional · Advanced)
+            </Text>
+            <Text style={[styles.caption, { color: colors.textMuted }]}>
+              {permissions.deviceOwner
+                ? 'Active · Computer-proof lock & silent auto-updates enabled'
+                : 'Optional one-time computer setup for maximum strictness'}
+            </Text>
+          </View>
+          <View style={{ transform: [{ rotate: showComputerProof ? '180deg' : '0deg' }] }}>
+            <ChevronDownIcon size={18} color={colors.textMuted} />
+          </View>
+        </TouchableOpacity>
+
+        {showComputerProof && (
+          <Card padding="md" style={styles.accordionBody}>
+            <Text style={[styles.caption, { color: colors.textSecondary, marginBottom: 10 }]}>
+              Blocks computer uninstall, Safe Mode, and extra user profiles while a plan is locked, and lets verified FocusBloom updates install silently with zero taps.
+            </Text>
+            <View style={[styles.codeBox, { backgroundColor: colors.surfaceAlt }]}>
+              <Text
+                style={[
+                  styles.codeText,
+                  { color: colors.textPrimary, fontFamily: theme.typography.mono.fontFamily },
+                ]}
+                selectable
+              >
+                {ADB_COMMAND}
+              </Text>
+            </View>
+            <View style={[styles.rowStart, { marginTop: 10 }]}>
+              <Button title="Copy ADB Command" size="sm" variant="secondary" onPress={handleCopyAdb} style={{ flex: 1 }} />
+              {permissions.deviceOwner && (
+                <Button
+                  title="Remove Mode"
+                  size="sm"
+                  variant="danger"
+                  onPress={async () => {
+                    const res = await clearDeviceOwner();
+                    await refreshPermissions();
+                    Alert.alert(res.success ? 'Removed' : 'Locked', res.message);
+                  }}
+                />
+              )}
+            </View>
+          </Card>
+        )}
       </ScrollView>
     </View>
   );
@@ -564,62 +607,39 @@ export default function SettingsScreen() {
 const styles = StyleSheet.create({
   screen: { flex: 1 },
   scroll: { flex: 1 },
-  scrollContent: { paddingHorizontal: 20, paddingBottom: 36 },
+  content: { paddingHorizontal: 16, paddingBottom: 40 },
   gap: { marginBottom: 14 },
-  backBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
-    borderWidth: 1,
+  sectionLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+    marginBottom: 8,
+    marginLeft: 4,
+    marginTop: 4,
+  },
+  rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  rowStart: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  permRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8 },
+  statusCircle: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  rowStart: { flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 },
-  rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
-  flex1: { flex: 1 },
-  cardTitle: { fontSize: 16, lineHeight: 21 },
   bodyMedium: { fontSize: 14, fontWeight: '600' },
-  bodySmall: { fontSize: 13, lineHeight: 19 },
-  caption: { fontSize: 12, lineHeight: 17 },
-  stepRow: {
-    borderTopWidth: 1,
-    paddingTop: 12,
-    marginTop: 12,
-    gap: 6,
-  },
-  statusDot: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    borderWidth: 1.5,
+  caption: { fontSize: 12, lineHeight: 17, marginTop: 1 },
+  divider: { height: StyleSheet.hairlineWidth, marginVertical: 4 },
+  restrictedBox: { marginTop: 10, padding: 12, borderRadius: 14 },
+  accordionHeader: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-  },
-  hintText: { fontSize: 12, lineHeight: 16, paddingLeft: 34 },
-  restrictedBox: {
-    borderWidth: 1,
-    borderRadius: 10,
-    padding: 12,
-    marginTop: 6,
-  },
-  codeBox: {
-    borderWidth: 1,
-    borderRadius: 8,
-    padding: 10,
-  },
-  codeText: { fontSize: 11, lineHeight: 16 },
-  updateBox: {
-    borderWidth: 1,
-    borderRadius: 10,
-    padding: 12,
+    gap: 12,
+    padding: 15,
+    borderRadius: 20,
     marginBottom: 10,
   },
-  themeRow: { flexDirection: 'row', gap: 8 },
-  themeBtn: {
-    flex: 1,
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingVertical: 10,
-    alignItems: 'center',
-  },
+  accordionBody: { marginBottom: 12, marginTop: -4 },
+  codeBox: { padding: 12, borderRadius: 12 },
+  codeText: { fontSize: 11, lineHeight: 16 },
 });

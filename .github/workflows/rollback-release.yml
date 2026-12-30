@@ -1,0 +1,157 @@
+name: Publish Seamless Rollback APK Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: 'Previous git tag or commit SHA to roll back to (e.g., v2.2.1)'
+        required: true
+        type: string
+      new_version_code:
+        description: 'Android versionCode higher than the buggy release (so Android installs in-place seamlessly!)'
+        required: true
+        type: string
+      rollback_tag:
+        description: 'Release tag to publish as Latest (e.g., v2.2.1-rollback.1)'
+        required: true
+        type: string
+      reason:
+        description: 'Short user-facing reason for the rollback'
+        required: false
+        default: 'Rolling back to the previous stable version while we fix an issue.'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  rollback-android:
+    name: Build & Publish Seamless Rollback APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout target rollback version
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_ref }}
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Bump versionCode for seamless in-place Android rollback
+        env:
+          NEW_CODE: ${{ inputs.new_version_code }}
+          ROLLBACK_TAG: ${{ inputs.rollback_tag }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const appJson = JSON.parse(fs.readFileSync("app.json", "utf8"));
+            const code = parseInt(process.env.NEW_CODE, 10);
+            if (!Number.isFinite(code) || code <= 0) throw new Error("Invalid new_version_code");
+            appJson.expo.android.versionCode = code;
+            appJson.expo.version = process.env.ROLLBACK_TAG.replace(/^v/i, "");
+            fs.writeFileSync("app.json", JSON.stringify(appJson, null, 2) + "\n");
+          '
+
+      - name: Accept Android SDK licenses & install API 35
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)
+          test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+
+      - name: Install npm dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Prebuild Android native project
+        run: npx expo prebuild --platform android --clean
+
+      - name: Decode persistent release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64"
+          mkdir -p android/app/keystore
+          echo "$KEYSTORE_BASE64" | base64 -d > android/app/keystore/release.keystore
+          echo "FOCUSBLOOM_KEYSTORE_PATH=$PWD/android/app/keystore/release.keystore" >> "$GITHUB_ENV"
+
+      - name: Build Signed Rollback APK
+        env:
+          FOCUSBLOOM_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          FOCUSBLOOM_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          FOCUSBLOOM_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          cd android
+          chmod +x ./gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Package Rollback APK, SHA-256 & manifest.json
+        env:
+          TARGET_REF: ${{ inputs.target_ref }}
+        run: |
+          APK_PATH=$(find android/app/build/outputs/apk/release -name "*.apk" -type f | head -1)
+          test -n "$APK_PATH"
+          cp "$APK_PATH" focusbloom-release.apk
+          SHA256=$(sha256sum focusbloom-release.apk | awk '{print $1}')
+          VERSION=$(node -p "require('./app.json').expo.version")
+          VERSION_CODE=$(node -p "require('./app.json').expo.android.versionCode")
+          PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          echo "$SHA256  focusbloom-release.apk" > focusbloom-release.apk.sha256
+          cat <<EOF > manifest.json
+          {
+            "version": "$VERSION",
+            "versionCode": $VERSION_CODE,
+            "sha256": "$SHA256",
+            "apkFileName": "focusbloom-release.apk",
+            "publishedAt": "$PUBLISHED_AT",
+            "isRollback": true,
+            "rollbackTarget": "$TARGET_REF"
+          }
+          EOF
+          cat manifest.json
+
+      - name: Publish Latest Rollback GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ROLLBACK_TAG: ${{ inputs.rollback_tag }}
+          TARGET_REF: ${{ inputs.target_ref }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          SHA256=$(awk '{print $1}' focusbloom-release.apk.sha256)
+          VERSION_CODE=$(node -p "require('./app.json').expo.android.versionCode")
+          NOTES_FILE=$(mktemp)
+          cat <<EOF > "$NOTES_FILE"
+          ## FocusBloom $ROLLBACK_TAG (Stable Rollback to $TARGET_REF)
+
+          $REASON
+
+          This rollback release is signed with FocusBloom's permanent keystore and uses build code \`$VERSION_CODE\` so your phone installs it **in-place with zero uninstall and zero data loss**.
+
+          - **Version Code:** \`$VERSION_CODE\`
+          - **SHA-256:** \`sha256: $SHA256\`
+          EOF
+          if gh release view "$ROLLBACK_TAG" >/dev/null 2>&1; then
+            gh release upload "$ROLLBACK_TAG" focusbloom-release.apk focusbloom-release.apk.sha256 manifest.json --clobber
+            gh release edit "$ROLLBACK_TAG" --title "FocusBloom $ROLLBACK_TAG (Rollback)" --notes-file "$NOTES_FILE" --latest
+          else
+            gh release create "$ROLLBACK_TAG" \
+              focusbloom-release.apk \
+              focusbloom-release.apk.sha256 \
+              manifest.json \
+              --target "$(git rev-parse HEAD)" \
+              --title "FocusBloom $ROLLBACK_TAG (Rollback)" \
+              --notes-file "$NOTES_FILE" \
+              --latest
+          fi

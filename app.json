@@ -3,7 +3,7 @@
     "name": "FocusBloom",
     "slug": "focusbloom",
     "scheme": "focusbloom",
-    "version": "2.0.1",
+    "version": "2.4.0",
     "description": "Strict, loophole-resistant social media blocker and daily focus planner.",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -20,7 +20,7 @@
     },
     "android": {
       "package": "com.focusbloom.app",
-      "versionCode": 3,
+      "versionCode": 9,
       "icon": "./assets/icon.png",
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",

@@ -1,79 +1,109 @@
-import React, { useEffect } from 'react';
-import { AppState, Linking } from 'react-native';
-import { Stack, useRouter, usePathname } from 'expo-router';
+import React, { useEffect, useRef } from 'react';
+import { AppState, AppStateStatus, View } from 'react-native';
+import { Stack, usePathname, useRouter } from 'expo-router';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
 import { useStore } from '@/store';
+import { subscribeUpdateDownloadProgress } from '@/native/FocusNative';
+import { AppDrawer } from '@/components/AppDrawer';
+import { OnboardingGuide } from '@/components/OnboardingGuide';
+import { RestrictedSettingsGuideModal } from '@/components/RestrictedSettingsGuideModal';
+import { SetupWizardModal } from '@/components/SetupWizardModal';
+import { MandatoryUpdateGate } from '@/components/MandatoryUpdateGate';
 
 function RootNavigator() {
+  const { colors } = useTheme();
   const router = useRouter();
   const pathname = usePathname();
-  const { colors } = useTheme();
   const hydrateFromNative = useStore((s) => s.hydrateFromNative);
-  const refreshRingingState = useStore((s) => s.refreshRingingState);
   const loadInstalledApps = useStore((s) => s.loadInstalledApps);
-  const runUpdateCheck = useStore((s) => s.runUpdateCheck);
+  const checkUpdates = useStore((s) => s.checkUpdates);
+  const runBackgroundAutoUpdateCheck = useStore((s) => s.runBackgroundAutoUpdateCheck);
+  const setUpdateDownload = useStore((s) => s.setUpdateDownload);
+  const syncActiveDownloadStatus = useStore((s) => s.syncActiveDownloadStatus);
   const ringingAlarm = useStore((s) => s.ringingAlarm);
-  const activeFocus = useStore((s) => s.snapshot.activeFocusSession);
+  const restrictedGuideOpen = useStore((s) => s.restrictedGuideOpen);
+  const setRestrictedGuideOpen = useStore((s) => s.setRestrictedGuideOpen);
+  const appStateRef = useRef<AppStateStatus>(AppState.currentState);
 
   useEffect(() => {
     hydrateFromNative();
-    loadInstalledApps();
-    runUpdateCheck().catch(() => {});
+    loadInstalledApps(false);
+    syncActiveDownloadStatus().catch(() => {});
+    // Silently check and stage updates in background (60-min client cooldown; never auto-pops OS installer)
+    checkUpdates(true).catch(() => {});
+    runBackgroundAutoUpdateCheck().catch(() => {});
 
-    const appSub = AppState.addEventListener('change', (state) => {
-      if (state === 'active') {
+    const unsubDownload = subscribeUpdateDownloadProgress((progress) => {
+      setUpdateDownload(progress);
+    });
+
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (appStateRef.current.match(/inactive|background/) && nextState === 'active') {
+        hydrateFromNative();
+        loadInstalledApps(false).catch(() => {});
+        syncActiveDownloadStatus().catch(() => {});
+        checkUpdates(true).catch(() => {});
+        runBackgroundAutoUpdateCheck().catch(() => {});
+      }
+      appStateRef.current = nextState;
+    });
+
+    const interval = setInterval(() => {
+      if (AppState.currentState === 'active') {
         hydrateFromNative();
       }
-    });
-
-    // Listen to deep links (e.g. focusbloom://alarm-ring while app is already foregrounded)
-    const urlSub = Linking.addEventListener('url', () => {
-      hydrateFromNative();
-    });
+    }, 5000);
 
     return () => {
-      appSub.remove();
-      urlSub.remove();
+      unsubDownload();
+      sub.remove();
+      clearInterval(interval);
     };
-  }, []);
+  }, [
+    hydrateFromNative,
+    loadInstalledApps,
+    checkUpdates,
+    runBackgroundAutoUpdateCheck,
+    setUpdateDownload,
+    syncActiveDownloadStatus,
+  ]);
 
-  // Poll ringing state every 3s while an active focus session is running so in-app Study Check-Ins pin immediately
-  useEffect(() => {
-    if (!activeFocus) return;
-    const id = setInterval(() => {
-      refreshRingingState().catch(() => {});
-    }, 3000);
-    return () => clearInterval(id);
-  }, [activeFocus?.sessionId]);
+  const pushingAlarmRef = useRef(false);
 
   useEffect(() => {
-    if (ringingAlarm && pathname !== '/alarm-ring') {
-      router.replace('/alarm-ring');
+    if (ringingAlarm?.active && pathname !== '/alarm-ring') {
+      if (!pushingAlarmRef.current) {
+        pushingAlarmRef.current = true;
+        router.push('/alarm-ring');
+      }
+    } else {
+      pushingAlarmRef.current = false;
     }
-  }, [ringingAlarm, pathname]);
+  }, [ringingAlarm?.active, pathname, router]);
 
   return (
-    <Stack
-      screenOptions={{
-        headerShown: false,
-        contentStyle: { backgroundColor: colors.background },
-        animation: 'fade',
-      }}
-    >
-      <Stack.Screen name="index" />
-      <Stack.Screen name="plan" />
-      <Stack.Screen name="focus" />
-      <Stack.Screen name="progress" />
-      <Stack.Screen name="settings" options={{ animation: 'slide_from_right' }} />
-      <Stack.Screen
-        name="alarm-ring"
-        options={{
-          animation: 'fade',
-          gestureEnabled: false,
+    <View style={{ flex: 1, backgroundColor: colors.background }}>
+      <Stack
+        screenOptions={{
+          headerShown: false,
+          contentStyle: { backgroundColor: colors.background },
+          animation: 'slide_from_right',
         }}
+      >
+        <Stack.Screen name="(tabs)" options={{ animation: 'none' }} />
+        <Stack.Screen name="settings" options={{ animation: 'slide_from_right' }} />
+        <Stack.Screen name="alarm-ring" options={{ gestureEnabled: false, animation: 'none' }} />
+      </Stack>
+      <AppDrawer />
+      <OnboardingGuide />
+      <SetupWizardModal />
+      <RestrictedSettingsGuideModal
+        visible={restrictedGuideOpen}
+        onClose={() => setRestrictedGuideOpen(false)}
       />
-    </Stack>
+      <MandatoryUpdateGate />
+    </View>
   );
 }
 

@@ -156,4 +156,93 @@ class UsageTrackerModule(private val reactContext: ReactApplicationContext) :
             }
         }
     }
+
+    @ReactMethod
+    fun getDailyUsageStats(promise: Promise) {
+        bgExecutor.execute {
+            try {
+                val cal = Calendar.getInstance().apply {
+                    set(Calendar.HOUR_OF_DAY, 0)
+                    set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }
+                val secondsMap = BlockerEngine.queryExactForegroundSecondsSince(
+                    reactContext,
+                    cal.timeInMillis,
+                    System.currentTimeMillis()
+                )
+                val pm = reactContext.packageManager
+                val arr = Arguments.createArray()
+                val sorted = secondsMap.entries
+                    .filter { it.value >= 15 && it.key != reactContext.packageName }
+                    .sortedByDescending { it.value }
+                    .take(20)
+
+                for ((pkg, sec) in sorted) {
+                    val label = try {
+                        pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+                    } catch (_: Exception) {
+                        pkg
+                    }
+                    val entry = Arguments.createMap().apply {
+                        putString("packageName", pkg)
+                        putString("name", label)
+                        putNull("icon")
+                        putInt("seconds", sec)
+                        putInt("minutes", sec / 60)
+                    }
+                    arr.pushMap(entry)
+                }
+                promise.resolve(arr)
+            } catch (e: Exception) {
+                promise.reject("DAILY_USAGE_ERR", e.message, e)
+            }
+        }
+    }
+
+    @ReactMethod
+    fun getWeeklyUsageTotals(promise: Promise) {
+        bgExecutor.execute {
+            try {
+                val arr = Arguments.createArray()
+                for (daysAgo in 6 downTo 0) {
+                    val dayStart = Calendar.getInstance().apply {
+                        add(Calendar.DAY_OF_YEAR, -daysAgo)
+                        set(Calendar.HOUR_OF_DAY, 0)
+                        set(Calendar.MINUTE, 0)
+                        set(Calendar.SECOND, 0)
+                        set(Calendar.MILLISECOND, 0)
+                    }
+                    val startMs = dayStart.timeInMillis
+                    val endMs = if (daysAgo == 0) System.currentTimeMillis() else startMs + 86_400_000L
+                    val secondsMap = BlockerEngine.queryExactForegroundSecondsSince(reactContext, startMs, endMs)
+                    var totalSec = 0
+                    for ((pkg, sec) in secondsMap) {
+                        if (pkg != reactContext.packageName) totalSec += sec
+                    }
+                    val dateStr = String.format(
+                        Locale.US,
+                        "%04d-%02d-%02d",
+                        dayStart.get(Calendar.YEAR),
+                        dayStart.get(Calendar.MONTH) + 1,
+                        dayStart.get(Calendar.DAY_OF_MONTH)
+                    )
+                    val item = Arguments.createMap().apply {
+                        putString("date", dateStr)
+                        putInt("minutes", totalSec / 60)
+                    }
+                    arr.pushMap(item)
+                }
+                promise.resolve(arr)
+            } catch (e: Exception) {
+                promise.reject("WEEKLY_TOTALS_ERR", e.message, e)
+            }
+        }
+    }
+
+    override fun invalidate() {
+        bgExecutor.shutdownNow()
+        super.invalidate()
+    }
 }

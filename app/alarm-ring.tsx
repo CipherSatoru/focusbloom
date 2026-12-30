@@ -52,33 +52,77 @@ export default function AlarmRingScreen() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [mathQ, setMathQ] = useState<NativeMathQuestion | null>(null);
   const [useBackupMath, setUseBackupMath] = useState(false);
+  const [isDismissing, setIsDismissing] = useState(false);
+  const [cameraKey, setCameraKey] = useState(0);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [showEmptyFallback, setShowEmptyFallback] = useState(false);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
 
   const scanLockRef = useRef(false);
+  const dismissedRef = useRef(false);
+  const navigatedRef = useRef(false);
   const cooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const exitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const navigateBackHome = () => {
+    if (navigatedRef.current) return;
+    navigatedRef.current = true;
+    try {
+      if (router.canDismiss()) {
+        router.dismissAll();
+      } else if (router.canGoBack()) {
+        router.back();
+      } else {
+        router.replace('/(tabs)');
+      }
+    } catch {
+      router.replace('/(tabs)');
+    }
+  };
 
   // Disable Android hardware Back button while alarm is active
   useEffect(() => {
-    const sub = BackHandler.addEventListener('hardwareBackPress', () => true);
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => !dismissedRef.current);
     return () => {
       sub.remove();
       if (cooldownTimerRef.current) {
         clearTimeout(cooldownTimerRef.current);
         cooldownTimerRef.current = null;
       }
+      if (exitTimerRef.current) {
+        clearTimeout(exitTimerRef.current);
+        exitTimerRef.current = null;
+      }
     };
   }, []);
 
+  // Safety fallback so this screen can never stall on a blank view if state is unavailable
+  useEffect(() => {
+    if (state || isDismissing) {
+      setShowEmptyFallback(false);
+      return;
+    }
+    const t = setTimeout(() => setShowEmptyFallback(true), 1500);
+    return () => clearTimeout(t);
+  }, [state, isDismissing]);
+
   const syncActiveMission = async () => {
+    if (dismissedRef.current) return;
     const active = await getRingingAlarmState();
+    if (dismissedRef.current) return;
     if (!active) {
-      router.replace('/');
+      dismissedRef.current = true;
+      setIsDismissing(true);
+      // Allow any active Android CameraX SurfaceView to unmount cleanly before leaving screen
+      exitTimerRef.current = setTimeout(() => {
+        navigateBackHome();
+      }, 140);
       return;
     }
     setState(active);
     if (active.missionType === 'math') {
       const q = await getNativeMathQuestion(false);
-      setMathQ(q);
+      if (!dismissedRef.current) setMathQ(q);
     } else if (active.missionType === 'qr' && !cameraPermission?.granted) {
       requestCameraPermission().catch(() => {});
     }
@@ -90,7 +134,7 @@ export default function AlarmRingScreen() {
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active') {
+      if (nextState === 'active' && !dismissedRef.current) {
         syncActiveMission();
       }
     });
@@ -98,9 +142,23 @@ export default function AlarmRingScreen() {
   }, []);
 
   const finishDismiss = async () => {
+    if (dismissedRef.current) return;
+    dismissedRef.current = true;
+    if (cooldownTimerRef.current) {
+      clearTimeout(cooldownTimerRef.current);
+      cooldownTimerRef.current = null;
+    }
+    // 1. Unmount CameraView FIRST so Android CameraX SurfaceView releases cleanly
+    //    before react-native-screens transitions back to Tabs (prevents black screen).
+    setIsDismissing(true);
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-    await hydrateFromNative();
-    router.replace('/');
+    await Promise.all([
+      hydrateFromNative().catch(() => {}),
+      new Promise<void>((resolve) => {
+        exitTimerRef.current = setTimeout(resolve, 200);
+      }),
+    ]);
+    navigateBackHome();
   };
 
   /**
@@ -175,22 +233,76 @@ export default function AlarmRingScreen() {
   };
 
   const handleQrScanned = async (data: string) => {
-    if (scanLockRef.current) return;
+    if (scanLockRef.current || dismissedRef.current) return;
     scanLockRef.current = true;
-    const ok = await verifyQrMission(data);
-    if (ok) {
-      await finishDismiss();
-    } else {
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
-      setErrorMsg('Different QR/barcode scanned. Find your registered item.');
-      cooldownTimerRef.current = setTimeout(() => {
-        scanLockRef.current = false;
-      }, 1200);
+    try {
+      const ok = await verifyQrMission(data);
+      if (ok) {
+        await finishDismiss();
+      } else {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
+        setErrorMsg('Different QR/barcode scanned. Find your registered item.');
+        cooldownTimerRef.current = setTimeout(() => {
+          scanLockRef.current = false;
+        }, 1200);
+      }
+    } catch {
+      scanLockRef.current = false;
+      setErrorMsg('Could not verify scan. Please try scanning again.');
     }
   };
 
+  if (isDismissing) {
+    return (
+      <View
+        style={[
+          styles.screen,
+          styles.centeredState,
+          { backgroundColor: colors.background },
+        ]}
+      >
+        <View style={[styles.topBadge, { backgroundColor: colors.successSoft, alignSelf: 'center' }]}>
+          <BellIcon size={15} color={colors.successText} />
+          <Text style={[styles.badgeText, { color: colors.successText }]}>ALARM TURNED OFF</Text>
+        </View>
+        <Text
+          style={[
+            styles.title,
+            {
+              color: colors.textPrimary,
+              fontFamily: theme.typography.display.fontFamily,
+              textAlign: 'center',
+            },
+          ]}
+        >
+          Good job — returning to FocusBloom
+        </Text>
+      </View>
+    );
+  }
+
   if (!state) {
-    return <View style={[styles.screen, { backgroundColor: colors.background }]} />;
+    return (
+      <View
+        style={[
+          styles.screen,
+          styles.centeredState,
+          { backgroundColor: colors.background },
+        ]}
+      >
+        <Text style={[styles.subtitle, { color: colors.textSecondary, textAlign: 'center' }]}>
+          {showEmptyFallback ? 'No active alarm found.' : 'Loading wake-up mission…'}
+        </Text>
+        {showEmptyFallback && (
+          <Button
+            title="Return to Home"
+            onPress={navigateBackHome}
+            variant="primary"
+            size="md"
+          />
+        )}
+      </View>
+    );
   }
 
   const effectiveMission = useBackupMath ? 'math' : state.missionType;
@@ -286,7 +398,7 @@ export default function AlarmRingScreen() {
         {effectiveMission === 'math' && mathQ && (
           <Card padding="lg" style={styles.card}>
             <View style={styles.rowBetween}>
-              <Text style={[styles.caption, { color: colors.ochreText, fontWeight: '600' }]}>
+              <Text style={[styles.caption, { color: colors.warningText, fontWeight: '600' }]}>
                 {mathQ.isBackup ? 'BACKUP MISSION (HARD)' : 'MATH MISSION'}
               </Text>
               <Text style={[styles.monoSmall, { color: colors.textSecondary, fontFamily: theme.typography.mono.fontFamily }]}>
@@ -400,16 +512,46 @@ export default function AlarmRingScreen() {
 
             <View style={styles.cameraContainer}>
               {cameraPermission?.granted ? (
-                <CameraView
-                  style={StyleSheet.absoluteFillObject}
-                  facing="back"
-                  barcodeScannerSettings={{
-                    barcodeTypes: ['qr', 'ean13', 'ean8', 'upc_a', 'upc_e', 'code128', 'code39'],
-                  }}
-                  onBarcodeScanned={(res) => {
-                    if (res.data) handleQrScanned(res.data);
-                  }}
-                />
+                cameraError ? (
+                  <View style={styles.cameraFallback}>
+                    <Text
+                      style={[
+                        styles.caption,
+                        { color: '#FFFFFF', textAlign: 'center', marginBottom: 10, paddingHorizontal: 16 },
+                      ]}
+                    >
+                      {cameraError}
+                    </Text>
+                    <Button
+                      title="Retry Camera"
+                      onPress={() => {
+                        setCameraError(null);
+                        setCameraKey((k) => k + 1);
+                      }}
+                      variant="primary"
+                      size="sm"
+                    />
+                  </View>
+                ) : (
+                  <CameraView
+                    key={cameraKey}
+                    style={StyleSheet.absoluteFillObject}
+                    facing="back"
+                    barcodeScannerSettings={{
+                      barcodeTypes: ['qr', 'ean13', 'ean8', 'upc_a', 'upc_e', 'code128', 'code39'],
+                    }}
+                    onMountError={(e) => {
+                      setCameraError(e?.message || 'Camera preview could not start. Tap Retry Camera.');
+                    }}
+                    onBarcodeScanned={
+                      isDismissing
+                        ? undefined
+                        : (res) => {
+                            if (res.data) handleQrScanned(res.data);
+                          }
+                    }
+                  />
+                )
               ) : (
                 <View style={styles.cameraFallback}>
                   <Button
@@ -443,6 +585,12 @@ export default function AlarmRingScreen() {
 
 const styles = StyleSheet.create({
   screen: { flex: 1 },
+  centeredState: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 28,
+    gap: 12,
+  },
   content: { paddingHorizontal: 22, paddingBottom: 32 },
   topBadge: {
     flexDirection: 'row',

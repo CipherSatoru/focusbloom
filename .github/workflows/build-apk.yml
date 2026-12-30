@@ -59,16 +59,20 @@ jobs:
           test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/BlockerEngine.kt
           test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/AppBlockerService.kt
           test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/AppUpdaterModule.kt
+          test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/UpdateDownloadService.kt
           test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/FocusDnsVpnService.kt
           test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/StudentAlarmEngine.kt
           test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/AlarmRingingService.kt
+          test -f android/app/src/main/java/com/focusbloom/app/nativeblocker/SocialDomainSyncManager.kt
           test -f android/app/src/main/res/xml/file_paths.xml
           test -f android/app/src/main/res/xml/device_admin.xml
           test -f android/app/src/main/res/xml/accessibility_service_config.xml
           grep -q "FocusBloomPackage()" android/app/src/main/java/com/focusbloom/app/MainApplication.kt
           grep -q "PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android/app/src/main/AndroidManifest.xml
+          grep -q "android.permission.ACCESS_NETWORK_STATE" android/app/src/main/AndroidManifest.xml
           grep -q "android.permission.WAKE_LOCK" android/app/src/main/AndroidManifest.xml
           grep -q "android.permission.USE_FULL_SCREEN_INTENT" android/app/src/main/AndroidManifest.xml
+          grep -q 'tools:node="remove"' android/app/src/main/AndroidManifest.xml
           grep -q "androidx.core.content.FileProvider" android/app/src/main/AndroidManifest.xml
           grep -q "FocusBloomDeviceAdmin" android/app/src/main/AndroidManifest.xml
 
@@ -101,13 +105,16 @@ jobs:
           SHA256=$(sha256sum focusbloom-release.apk | awk '{print $1}')
           VERSION=$(node -p "require('./app.json').expo.version")
           VERSION_CODE=$(node -p "require('./app.json').expo.android.versionCode")
+          PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           echo "$SHA256  focusbloom-release.apk" > focusbloom-release.apk.sha256
           cat <<EOF > manifest.json
           {
             "version": "$VERSION",
             "versionCode": $VERSION_CODE,
             "sha256": "$SHA256",
-            "apkFileName": "focusbloom-release.apk"
+            "apkFileName": "focusbloom-release.apk",
+            "publishedAt": "$PUBLISHED_AT",
+            "isRollback": false
           }
           EOF
           cat manifest.json

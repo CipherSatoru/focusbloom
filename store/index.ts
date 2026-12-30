@@ -1,107 +1,132 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import {
+import type {
+  AutoUpdateStatus,
   CommitmentPlan,
-  ExamGoal,
+  DailyAppUsage,
+  ExamCountdown,
   Habit,
-  InstalledApp,
+  InstalledAppInfo,
   NativeSnapshot,
   PermissionStatus,
   RingingAlarmState,
-  StudentAlarm,
   StudentRoutines,
-  ThemeMode,
+  StudyPingConfig,
   UpdateCheckResult,
+  UpdateDownloadProgress,
+  UpdateExpiryStatus,
+  WakeAlarm,
 } from '@/types';
 import {
-  awardNativeHabitXp,
-  checkForUpdates,
+  EMPTY_ROUTINES,
+  EMPTY_SNAPSHOT,
+  EMPTY_STUDY_PING,
+  awardHabitXp,
+  checkAutoUpdateBackground,
+  checkCanScheduleExactAlarms,
+  checkForAppUpdates,
   checkPermissions,
+  claimDailyQuestXp,
+  getActiveDownloadStatus,
+  getAutoUpdateStatus,
+  getDailyAppUsage,
   getInstalledApps,
   getNativeSnapshot,
   getRingingAlarmState,
   getStudentAlarms,
   getStudentRoutines,
+  getStudyPingStatus,
+  getUpdateExpiryStatus,
+  getWeeklyUsageTotals,
+  isAndroidNative,
+  startBlockingService,
+  triggerAutoUpdateCheckAndInstall,
 } from '@/native/FocusNative';
 
-const DEFAULT_HABITS: Habit[] = [
-  {
-    id: 'read-30',
-    name: 'Read 30 minutes off-screen',
-    note: 'Textbook, paper book, or notes without scrolling',
-    completedDates: [],
-  },
-  {
-    id: 'morning-review',
-    name: 'Review today’s study plan',
-    note: 'Pick the 2 most important topics before opening social apps',
-    completedDates: [],
-  },
-  {
-    id: 'phone-away-bed',
-    name: 'Charge phone away from bed',
-    note: 'Makes morning wake-up missions effortless',
-    completedDates: [],
-  },
-];
-
-interface AppStoreState {
-  // User preferences & non-enforcement data persisted in AsyncStorage
-  themeMode: ThemeMode;
-  studyPingIntervalMin: number;
-  strictFocusDefault: boolean;
-  habits: Habit[];
-  examGoals: ExamGoal[];
-  onboardingDismissed: boolean;
-
-  // Hydrated authoritative native state (NEVER treated as authoritative from JS storage)
-  permissions: PermissionStatus;
-  snapshot: NativeSnapshot;
-  installedApps: InstalledApp[];
-  alarms: StudentAlarm[];
-  ringingAlarm: RingingAlarmState | null;
-  routines: StudentRoutines;
-  updateInfo: UpdateCheckResult | null;
-  isHydrating: boolean;
-
-  // Actions
-  setThemeMode: (mode: ThemeMode) => void;
-  setStudyPingIntervalMin: (minutes: number) => void;
-  setStrictFocusDefault: (strict: boolean) => void;
-  dismissOnboarding: () => void;
-  hydrateFromNative: () => Promise<void>;
-  refreshPermissions: () => Promise<PermissionStatus>;
-  loadInstalledApps: () => Promise<void>;
-  refreshAlarmsAndRoutines: () => Promise<void>;
-  refreshRingingState: () => Promise<RingingAlarmState | null>;
-  runUpdateCheck: () => Promise<UpdateCheckResult>;
-
-  // Habits & Exam Countdowns
-  addHabit: (name: string, note: string) => void;
-  deleteHabit: (id: string) => void;
-  toggleHabitToday: (id: string) => Promise<number>;
-  addExamGoal: (title: string, targetDate: string, dailyMinutesGoal: number) => void;
-  deleteExamGoal: (id: string) => void;
-  setFallbackPlan: (plan: CommitmentPlan) => void;
+export function hasAllCoreProtections(perms: PermissionStatus): boolean {
+  return Boolean(
+    perms.deviceAdmin &&
+      perms.usageAccess &&
+      perms.overlay &&
+      perms.accessibility &&
+      perms.batteryOptimizationExempt
+  );
 }
 
-const EMPTY_SNAPSHOT: NativeSnapshot = {
-  logicalDayKey: new Date().toISOString().slice(0, 10),
-  clockTampered: false,
-  totalXp: 0,
-  cleanStreakDays: 0,
-  bestStreakDays: 0,
-  blockedAttemptsToday: 0,
-  blockedAttemptsTotal: 0,
-  tamperEventsToday: 0,
-  xpHistory: [],
-  usageSecondsToday: {},
-  plan: null,
-  activeFocusSession: null,
-};
+export function countMissingCoreProtections(perms: PermissionStatus): number {
+  let missing = 0;
+  if (!perms.deviceAdmin) missing++;
+  if (!perms.usageAccess) missing++;
+  if (!perms.overlay) missing++;
+  if (!perms.accessibility) missing++;
+  if (!perms.batteryOptimizationExempt) missing++;
+  return missing;
+}
 
-const EMPTY_PERMS: PermissionStatus = {
+interface AppState {
+  snapshot: NativeSnapshot;
+  permissions: PermissionStatus;
+  canScheduleExactAlarms: boolean;
+  installedApps: InstalledAppInfo[];
+  lastInstalledAppsVersion: number;
+  dailyUsage: DailyAppUsage[];
+  weeklyUsage: Array<{ date: string; minutes: number }>;
+  updateInfo: UpdateCheckResult | null;
+  updateExpiry: UpdateExpiryStatus | null;
+  autoUpdateStatus: AutoUpdateStatus;
+  updateDownload: UpdateDownloadProgress | null;
+  alarms: WakeAlarm[];
+  ringingAlarm: RingingAlarmState | null;
+  studyPing: StudyPingConfig;
+  routines: StudentRoutines;
+  habits: Habit[];
+  examCountdowns: ExamCountdown[];
+  onboardingSeen: boolean;
+  drawerOpen: boolean;
+  guideModalOpen: boolean;
+  restrictedGuideOpen: boolean;
+  setupWizardOpen: boolean;
+  setupWizardReason: string | null;
+  themeMode: 'system' | 'light' | 'dark';
+  hydrating: boolean;
+  lastHydratedAt: number;
+  lastSilentUpdateCheckMs: number;
+
+  // Actions
+  hydrateFromNative: () => Promise<void>;
+  refreshPermissions: () => Promise<PermissionStatus>;
+  refreshUpdateExpiry: () => Promise<UpdateExpiryStatus | null>;
+  refreshAlarmsAndStudentState: () => Promise<void>;
+  loadInstalledApps: (force?: boolean) => Promise<void>;
+  checkUpdates: (silent?: boolean) => Promise<UpdateCheckResult | null>;
+  setUpdateDownload: (progress: UpdateDownloadProgress | null) => void;
+  syncActiveDownloadStatus: () => Promise<UpdateDownloadProgress | null>;
+  runBackgroundAutoUpdateCheck: () => Promise<void>;
+  runAutoUpdateCheck: () => Promise<{ prompted: boolean; needsInstallPermission: boolean; readyVersionName: string }>;
+  addHabit: (name: string) => void;
+  deleteHabit: (id: string) => void;
+  toggleHabitToday: (id: string) => Promise<number>;
+  claimQuest: (questId: string, label: string, amount: number) => Promise<number>;
+  addExamCountdown: (title: string, dateIso: string) => void;
+  deleteExamCountdown: (id: string) => void;
+  setFallbackPlan: (plan: CommitmentPlan | null) => void;
+  setOnboardingSeen: (seen: boolean) => void;
+  setDrawerOpen: (open: boolean) => void;
+  setGuideModalOpen: (open: boolean) => void;
+  setRestrictedGuideOpen: (open: boolean) => void;
+  openSetupWizard: (reason?: string | null) => void;
+  closeSetupWizard: () => void;
+  setThemeMode: (mode: 'system' | 'light' | 'dark') => void;
+}
+
+const DEFAULT_HABITS: Habit[] = [
+  { id: 'h-morning-study', name: 'First 30 minutes phone-free', completedDates: [] },
+  { id: 'h-deep-work', name: 'Complete one focused study block', completedDates: [] },
+  { id: 'h-night-winddown', name: 'Put phone away before bed', completedDates: [] },
+];
+
+const INITIAL_PERMISSIONS: PermissionStatus = {
   usageAccess: false,
   accessibility: false,
   overlay: false,
@@ -109,185 +134,321 @@ const EMPTY_PERMS: PermissionStatus = {
   deviceAdmin: false,
   deviceOwner: false,
   batteryOptimizationExempt: false,
-  postNotifications: false,
+  postNotifications: true,
   vpnPrepared: false,
   vpnRunning: false,
   canInstallPackages: false,
-  sdkInt: 35,
+  sdkInt: 34,
 };
 
-const EMPTY_ROUTINES: StudentRoutines = {
-  bedtimeEnabled: false,
-  bedtimeStartMin: 23 * 60,
-  bedtimeEndMin: 6 * 60 + 30,
-  morningLockEnabled: false,
-  bedtimeActiveNow: false,
-  morningLockActiveNow: false,
+const INITIAL_AUTO_UPDATE: AutoUpdateStatus = {
+  autoUpdateEnabled: true,
+  hasReadyApk: false,
+  readyVersionName: '',
+  readyVersionCode: 0,
 };
 
-export const useStore = create<AppStoreState>()(
+export const useStore = create<AppState>()(
   persist(
     (set, get) => ({
-      themeMode: 'system',
-      studyPingIntervalMin: 20,
-      strictFocusDefault: true,
-      habits: DEFAULT_HABITS,
-      examGoals: [],
-      onboardingDismissed: false,
-
-      permissions: EMPTY_PERMS,
       snapshot: EMPTY_SNAPSHOT,
+      permissions: INITIAL_PERMISSIONS,
+      canScheduleExactAlarms: true,
       installedApps: [],
+      lastInstalledAppsVersion: 0,
+      dailyUsage: [],
+      weeklyUsage: [],
+      updateInfo: null,
+      updateExpiry: null,
+      autoUpdateStatus: INITIAL_AUTO_UPDATE,
+      updateDownload: null,
       alarms: [],
       ringingAlarm: null,
+      studyPing: EMPTY_STUDY_PING,
       routines: EMPTY_ROUTINES,
-      updateInfo: null,
-      isHydrating: false,
-
-      setThemeMode: (mode) => set({ themeMode: mode }),
-      setStudyPingIntervalMin: (minutes) => set({ studyPingIntervalMin: minutes }),
-      setStrictFocusDefault: (strict) => set({ strictFocusDefault: strict }),
-      dismissOnboarding: () => set({ onboardingDismissed: true }),
+      habits: DEFAULT_HABITS,
+      examCountdowns: [],
+      onboardingSeen: false,
+      drawerOpen: false,
+      guideModalOpen: false,
+      restrictedGuideOpen: false,
+      setupWizardOpen: false,
+      setupWizardReason: null,
+      themeMode: 'system',
+      hydrating: false,
+      lastHydratedAt: 0,
+      lastSilentUpdateCheckMs: 0,
 
       hydrateFromNative: async () => {
-        set({ isHydrating: true });
+        set({ hydrating: true });
         try {
-          const [perms, snap, alarms, routines, ringing] = await Promise.all([
-            checkPermissions(),
-            getNativeSnapshot(),
-            getStudentAlarms(),
-            getStudentRoutines(),
-            getRingingAlarmState(),
-          ]);
+          const [perms, snap, daily, weekly, alarms, ringing, ping, routines, exactOk, autoUpd, expiry, activeDl] =
+            await Promise.all([
+              checkPermissions(),
+              getNativeSnapshot(),
+              getDailyAppUsage(),
+              getWeeklyUsageTotals(),
+              getStudentAlarms(),
+              getRingingAlarmState(),
+              getStudyPingStatus(),
+              getStudentRoutines(),
+              checkCanScheduleExactAlarms(),
+              getAutoUpdateStatus(),
+              getUpdateExpiryStatus(),
+              getActiveDownloadStatus(),
+            ]);
+
+          if (
+            isAndroidNative &&
+            (snap.plan?.isLocked ||
+              snap.plan?.blockAllSocial ||
+              (snap.plan && Object.keys(snap.plan.rules || {}).length > 0) ||
+              snap.activeFocusSession)
+          ) {
+            startBlockingService().catch(() => {});
+          }
+
+          const prevAppsVer = get().lastInstalledAppsVersion;
+          const nextAppsVer = snap.installedAppsVersion ?? prevAppsVer;
+
           set((state) => ({
             permissions: perms,
-            snapshot: snap ?? state.snapshot,
+            canScheduleExactAlarms: exactOk,
+            snapshot: isAndroidNative ? snap : { ...state.snapshot, ...snap, plan: state.snapshot.plan },
+            lastInstalledAppsVersion: nextAppsVer,
+            dailyUsage: daily,
+            weeklyUsage: weekly,
             alarms,
-            routines,
             ringingAlarm: ringing,
-            isHydrating: false,
+            studyPing: ping,
+            routines,
+            autoUpdateStatus: autoUpd,
+            updateExpiry: expiry,
+            updateDownload:
+              activeDl && (activeDl.active || activeDl.stage === 'error')
+                ? activeDl
+                : state.updateDownload?.active
+                  ? activeDl
+                  : state.updateDownload,
+            lastHydratedAt: Date.now(),
           }));
-        } catch {
-          set({ isHydrating: false });
+
+          // Automatically refresh installed apps whenever an app was installed or uninstalled!
+          if (prevAppsVer > 0 && nextAppsVer !== prevAppsVer) {
+            get().loadInstalledApps(true).catch(() => {});
+          }
+        } finally {
+          set({ hydrating: false });
         }
       },
 
       refreshPermissions: async () => {
-        const perms = await checkPermissions();
-        set({ permissions: perms });
+        const [perms, exactOk] = await Promise.all([
+          checkPermissions(),
+          checkCanScheduleExactAlarms(),
+        ]);
+        set({ permissions: perms, canScheduleExactAlarms: exactOk });
         return perms;
       },
 
-      loadInstalledApps: async () => {
+      refreshUpdateExpiry: async () => {
+        try {
+          const expiry = await getUpdateExpiryStatus();
+          set({ updateExpiry: expiry });
+          return expiry;
+        } catch {
+          return null;
+        }
+      },
+
+      refreshAlarmsAndStudentState: async () => {
+        const [alarms, ringing, ping, routines] = await Promise.all([
+          getStudentAlarms(),
+          getRingingAlarmState(),
+          getStudyPingStatus(),
+          getStudentRoutines(),
+        ]);
+        set({ alarms, ringingAlarm: ringing, studyPing: ping, routines });
+      },
+
+      loadInstalledApps: async (force = false) => {
+        if (!force && get().installedApps.length > 0) return;
         const apps = await getInstalledApps();
-        if (apps.length > 0) {
-          apps.sort((a, b) => {
-            if (a.isSocial !== b.isSocial) return a.isSocial ? -1 : 1;
-            return a.name.localeCompare(b.name);
+        apps.sort((a, b) => {
+          if (a.isSocial !== b.isSocial) return a.isSocial ? -1 : 1;
+          return a.name.localeCompare(b.name);
+        });
+        set({ installedApps: apps });
+      },
+
+      checkUpdates: async (silent = false) => {
+        const now = Date.now();
+        if (silent && now - get().lastSilentUpdateCheckMs < 60 * 60 * 1000) {
+          return get().updateInfo;
+        }
+        try {
+          const [res, autoUpd, expiry] = await Promise.all([
+            checkForAppUpdates(),
+            getAutoUpdateStatus(),
+            getUpdateExpiryStatus(),
+          ]);
+          set({
+            updateInfo: res,
+            autoUpdateStatus: autoUpd,
+            updateExpiry: expiry,
+            ...(silent ? { lastSilentUpdateCheckMs: now } : {}),
           });
-          set({ installedApps: apps });
+          return res;
+        } catch {
+          return null;
         }
       },
 
-      refreshAlarmsAndRoutines: async () => {
-        const [alarms, routines] = await Promise.all([getStudentAlarms(), getStudentRoutines()]);
-        set({ alarms, routines });
-      },
-
-      refreshRingingState: async () => {
-        const ringing = await getRingingAlarmState();
-        set({ ringingAlarm: ringing });
-        return ringing;
-      },
-
-      runUpdateCheck: async () => {
-        const info = await checkForUpdates();
-        set({ updateInfo: info });
-        return info;
-      },
-
-      addHabit: (name, note) => {
-        const cleanName = name.trim();
-        if (!cleanName) return;
-        const newHabit: Habit = {
-          id: `habit-${Date.now()}`,
-          name: cleanName,
-          note: note.trim(),
-          completedDates: [],
-        };
-        set((s) => ({ habits: [...s.habits, newHabit] }));
-      },
-
-      deleteHabit: (id) => {
-        set((s) => ({ habits: s.habits.filter((h) => h.id !== id) }));
-      },
-
-      toggleHabitToday: async (id) => {
-        const state = get();
-        const dayKey = state.snapshot.logicalDayKey || new Date().toISOString().slice(0, 10);
-        const habit = state.habits.find((h) => h.id === id);
-        if (!habit) return 0;
-
-        const alreadyDone = habit.completedDates.includes(dayKey);
-        if (alreadyDone) {
-          set((s) => ({
-            habits: s.habits.map((h) =>
-              h.id === id
-                ? { ...h, completedDates: h.completedDates.filter((d) => d !== dayKey) }
-                : h
-            ),
-          }));
-          return 0;
+      setUpdateDownload: (progress) => {
+        set({ updateDownload: progress });
+        if (progress && (progress.stage === 'ready' || progress.stage === 'installing')) {
+          getAutoUpdateStatus()
+            .then((autoUpd) => set({ autoUpdateStatus: autoUpd }))
+            .catch(() => {});
         }
+      },
 
-        // Complete habit -> ask native engine for anti-cheat idempotent XP
-        const awarded = await awardNativeHabitXp(habit.id, habit.name);
-        set((s) => ({
-          habits: s.habits.map((h) =>
-            h.id === id
-              ? { ...h, completedDates: [...h.completedDates, dayKey] }
-              : h
-          ),
+      syncActiveDownloadStatus: async () => {
+        try {
+          const [status, autoUpd] = await Promise.all([
+            getActiveDownloadStatus(),
+            getAutoUpdateStatus(),
+          ]);
+          set({
+            autoUpdateStatus: autoUpd,
+            updateDownload:
+              status && status.stage !== 'idle'
+                ? status
+                : null,
+          });
+          return status;
+        } catch {
+          return null;
+        }
+      },
+
+      runBackgroundAutoUpdateCheck: async () => {
+        try {
+          await checkAutoUpdateBackground();
+          const [autoUpd, expiry] = await Promise.all([
+            getAutoUpdateStatus(),
+            getUpdateExpiryStatus(),
+          ]);
+          set({ autoUpdateStatus: autoUpd, updateExpiry: expiry });
+        } catch {
+          // Ignore network errors silently
+        }
+      },
+
+      runAutoUpdateCheck: async () => {
+        const res = await triggerAutoUpdateCheckAndInstall();
+        const [autoUpd, expiry] = await Promise.all([
+          getAutoUpdateStatus(),
+          getUpdateExpiryStatus(),
+        ]);
+        set({ autoUpdateStatus: autoUpd, updateExpiry: expiry });
+        return res;
+      },
+
+      addHabit: (name: string) => {
+        const trimmed = name.trim();
+        if (!trimmed) return;
+        set((state) => ({
+          habits: [
+            ...state.habits,
+            { id: `h-${Date.now()}`, name: trimmed, completedDates: [] },
+          ],
         }));
-        const snap = await getNativeSnapshot();
-        if (snap) set({ snapshot: snap });
+      },
+
+      deleteHabit: (id: string) => {
+        set((state) => ({
+          habits: state.habits.filter((h) => h.id !== id),
+        }));
+      },
+
+      toggleHabitToday: async (id: string) => {
+        const state = get();
+        const today = state.snapshot.logicalDayKey || new Date().toISOString().slice(0, 10);
+        const target = state.habits.find((h) => h.id === id);
+        if (!target) return 0;
+
+        const alreadyDone = target.completedDates.includes(today);
+        const updatedHabits = state.habits.map((h) => {
+          if (h.id !== id) return h;
+          return {
+            ...h,
+            completedDates: alreadyDone
+              ? h.completedDates.filter((d) => d !== today)
+              : [...h.completedDates, today],
+          };
+        });
+        set({ habits: updatedHabits });
+
+        if (!alreadyDone) {
+          const awarded = await awardHabitXp(target.id, target.name);
+          if (awarded > 0) {
+            await get().hydrateFromNative();
+          }
+          return awarded;
+        }
+        return 0;
+      },
+
+      claimQuest: async (questId: string, label: string, amount: number) => {
+        const awarded = await claimDailyQuestXp(questId, label, amount);
+        if (awarded > 0) {
+          await get().hydrateFromNative();
+        }
         return awarded;
       },
 
-      addExamGoal: (title, targetDate, dailyMinutesGoal) => {
-        const clean = title.trim();
-        if (!clean) return;
-        const item: ExamGoal = {
-          id: `exam-${Date.now()}`,
-          title: clean,
-          targetDate,
-          dailyMinutesGoal: Math.max(15, dailyMinutesGoal),
-        };
-        set((s) => ({ examGoals: [...s.examGoals, item] }));
+      addExamCountdown: (title: string, dateIso: string) => {
+        const cleanTitle = title.trim();
+        if (!cleanTitle || !/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) return;
+        set((state) => ({
+          examCountdowns: [
+            ...state.examCountdowns,
+            { id: `exam-${Date.now()}`, title: cleanTitle, dateIso },
+          ].sort((a, b) => a.dateIso.localeCompare(b.dateIso)),
+        }));
       },
 
-      deleteExamGoal: (id) => {
-        set((s) => ({ examGoals: s.examGoals.filter((e) => e.id !== id) }));
+      deleteExamCountdown: (id: string) => {
+        set((state) => ({
+          examCountdowns: state.examCountdowns.filter((e) => e.id !== id),
+        }));
       },
 
       setFallbackPlan: (plan) => {
-        set((s) => ({
-          snapshot: { ...s.snapshot, plan },
+        set((state) => ({
+          snapshot: { ...state.snapshot, plan },
         }));
       },
+
+      setOnboardingSeen: (seen: boolean) => set({ onboardingSeen: seen }),
+      setDrawerOpen: (open: boolean) => set({ drawerOpen: open }),
+      setGuideModalOpen: (open: boolean) => set({ guideModalOpen: open }),
+      setRestrictedGuideOpen: (open: boolean) => set({ restrictedGuideOpen: open }),
+      openSetupWizard: (reason = null) =>
+        set({ setupWizardOpen: true, setupWizardReason: reason ?? null }),
+      closeSetupWizard: () =>
+        set({ setupWizardOpen: false, setupWizardReason: null }),
+      setThemeMode: (mode: 'system' | 'light' | 'dark') => set({ themeMode: mode }),
     }),
     {
-      name: 'focusbloom-v2-ui-store',
+      name: 'focusbloom-ui-store-v3',
       storage: createJSONStorage(() => AsyncStorage),
-      partialize: (s) => ({
-        // Persist ONLY UI preferences, habits, and exam countdowns.
-        // Active lock plans, usage quotas, focus locks, and XP ALWAYS hydrate from native BlockerEngine!
-        themeMode: s.themeMode,
-        studyPingIntervalMin: s.studyPingIntervalMin,
-        strictFocusDefault: s.strictFocusDefault,
-        habits: s.habits,
-        examGoals: s.examGoals,
-        onboardingDismissed: s.onboardingDismissed,
+      partialize: (state) => ({
+        habits: state.habits,
+        examCountdowns: state.examCountdowns,
+        onboardingSeen: state.onboardingSeen,
+        themeMode: state.themeMode,
       }),
     }
   )
